@@ -1,0 +1,402 @@
+---
+title: "Hybrid Model"
+author: "Clemens, Volki, Lara, Yaro, Alireza"
+date: "2026-04-15"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+
+```{r cars}
+##load data   ##from unit1
+library(recommenderlab)
+library(ggplot2)
+library(httr2)
+library(jsonlite)
+
+
+data("MovieLense")
+
+ratings <- as(MovieLense, "matrix")
+users <- MovieLenseUser
+items <- MovieLenseMeta
+```
+
+
+```{r cars}
+##prepare data as in unit 1   ##filtering
+valid_items <- apply(ratings, 2, function(x) sum(!is.na(x)) >= 20)
+ratings_filtered <- ratings[, valid_items]
+
+valid_users <- apply(ratings_filtered, 1, function(r) sum(!is.na(r)) >= 20)
+ratings_filtered <- ratings_filtered[valid_users, ]
+ratings_filtered<-as(ratings_filtered, "realRatingMatrix")
+```
+
+
+
+```{r}
+##normalize ratings
+
+#ratings_norm <- ratings_filtered -
+#  matrix(
+#    rowMeans(ratings_filtered, na.rm = TRUE),
+#    ncol = ncol(ratings_filtered),
+#    nrow = nrow(ratings_filtered)
+#  )
+
+#clean_vals <- as.vector(ratings_norm)
+#clean_vals <- clean_vals[!is.na(clean_vals)]
+#ratings_formatted <- as(ratings_norm, "realRatingMatrix")
+```
+
+
+
+
+```{r}
+library(Matrix)
+##step1: Train CF model and make predictions
+cf_svd_model <- Recommender(
+  ratings_filtered,
+  method = "SVD",
+)
+cf_svd_pred <- predict(cf_svd_model, ratings_filtered, type = "ratings" )    ###maybe change n to see if hybrid model works better
+cf_svd_pred
+class(cf_svd_pred)
+cf_score_matrix <- as(cf_svd_pred, "dgCMatrix")
+
+
+class(cf_score_matrix)
+
+as.matrix(cf_score_matrix[1:6, 1:5])
+
+
+```
+
+
+```{r}
+##step2: Content based with tf-idf on movie titles only    ##reuse tf-idf from unit2
+
+library(text2vec)
+library(stopwords)
+library(textstem)
+
+# --- movie titles statt descriptions ---
+movie_id <- colnames(ratings_filtered)
+text_clean <- MovieLenseMeta$title[valid_items]
+names(text_clean) <- movie_id
+
+# optional: lemmatize
+text_lemma <- textstem::lemmatize_strings(text_clean)
+
+it <- itoken(text_lemma, tokenizer = word_tokenizer, progressbar = FALSE)
+
+vocab <- create_vocabulary(it)
+vocab <- prune_vocabulary(vocab, term_count_min = 1, doc_proportion_max = 0.8)
+vocab <- vocab[!vocab$term %in% stopwords::stopwords("en"), ]
+
+vectorizer <- vocab_vectorizer(vocab)
+dtm <- create_dtm(it, vectorizer)
+
+tfidf <- TfIdf$new()
+X_tfidf <- as.matrix(tfidf$fit_transform(dtm))
+
+# row-normalize
+row_norm <- sqrt(rowSums(X_tfidf^2))
+row_norm[row_norm == 0] <- 1
+X_tfidf <- X_tfidf / row_norm
+
+rownames(X_tfidf) <- movie_id
+
+
+
+##################
+
+cbf_score_matrix <- matrix(NA, nrow = nrow(ratings_filtered), ncol = ncol(ratings_filtered))
+rownames(cbf_score_matrix) <- rownames(ratings_filtered)
+colnames(cbf_score_matrix) <- colnames(ratings_filtered)
+
+for (u in 1:nrow(ratings_filtered)) {
+  user_ratings <- ratings_filtered[u, ]
+  liked_idx <- which(!is.na(user_ratings) & user_ratings >= 2.5)
+  
+  if (length(liked_idx) == 0) next
+  
+  user_profile <- colMeans(X_tfidf[liked_idx, , drop = FALSE])
+  
+  scores <- as.numeric(X_tfidf %*% user_profile)
+  scores[!is.na(user_ratings)] <- NA
+  
+  cbf_score_matrix[u, ] <- scores
+}
+
+cbf_score_matrix <- as(cbf_score_matrix, "dgCMatrix")
+
+dim(cbf_score_matrix)
+dim(cf_score_matrix)   #### both have to be equal
+
+all(rownames(cf_score_matrix) == rownames(cbf_score_matrix))
+all(colnames(cf_score_matrix) == colnames(cbf_score_matrix))
+```
+```{r}
+##step 3: hybridize both --> first normalize cf ratings so cf & cbf scores are between 0 and 1
+
+cf_score_matrix_norm<- cf_score_matrix/5
+
+as.matrix(cf_score_matrix_norm[1:6, 1:5])
+
+
+##now add matrizes to get the hybrid score
+hybrid_matrix<-cf_score_matrix_norm+cbf_score_matrix
+as.matrix(hybrid_matrix[1:6, 1:5])
+
+##get top 200 scores per user
+get_top_n <- function(scores, n = 200) {
+  idx <- order(scores, decreasing = TRUE, na.last = NA)[1:n]
+  return(idx)
+}
+
+top200_list <- lapply(1:nrow(hybrid_matrix), function(u) {
+  scores <- hybrid_matrix[u, ]
+  order(scores, decreasing = TRUE, na.last = NA)[1:200]
+})
+top200_list[[1]]
+length(top200_list[[1]])
+#colnames(hybrid_matrix)[top200_list[[1]]]  ###look at films
+
+```
+```{r}
+##reevaluate results with SOM-CF
+#first create film genre matrix
+# gefilterte Filmdaten passend zu ratings_filtered
+items_filtered <- MovieLenseMeta[valid_items, ]
+
+# Genre columns from movielens
+genre_cols <- c(
+  "Action", "Adventure", "Animation", "Children's", "Comedy", "Crime",
+  "Documentary", "Drama", "Fantasy", "Film-Noir", "Horror", "Musical",
+  "Mystery", "Romance", "Sci-Fi", "Thriller", "War", "Western"
+)
+
+colnames(items)
+genre_cols %in% colnames(items)
+colnames(items)
+
+movie_genre_matrix <- as.matrix(items_filtered[, genre_cols])
+
+# same order as ratings filtered
+rownames(movie_genre_matrix) <- colnames(ratings_filtered)
+
+dim(movie_genre_matrix)
+head(movie_genre_matrix)
+
+
+```
+```{r}
+###train SOM
+#install.packages("kohonen")
+library(kohonen)
+
+set.seed(1)
+
+str(movie_genre_matrix)
+sum(is.na(movie_genre_matrix))
+
+
+som_grid <- somgrid(xdim = 10, ydim = 10, topo = "rectangular")
+
+som_model <- som(
+  movie_genre_matrix,
+  grid = som_grid,
+  rlen = 1000,
+  alpha = c(0.9, 0.01)
+)
+
+x<-length(som_model$unit.classif)
+y<-head(som_model$unit.classif)
+z<-dim(som_model$codes[[1]])
+
+cat(x, y, z)
+
+
+
+##kmeans on SOM results
+som_codes <- som_model$codes[[1]]
+
+kmeans_model <- kmeans(
+  som_codes,
+  centers = 7,
+  nstart = 20
+)
+
+# Cluster for each SOM cell
+unit_cluster <- kmeans_model$cluster
+
+# each Film has  SOM-cell:
+film_unit <- som_model$unit.classif
+
+#  Cluster for each Films
+movie_cluster <- unit_cluster[film_unit]
+
+# add names from matrix
+names(movie_cluster) <- rownames(movie_genre_matrix)
+
+
+length(movie_cluster)
+head(movie_cluster)
+table(movie_cluster)
+
+```
+```{r}
+##create favorit cluster for each user
+# favorite cluster for one user
+class(ratings_filtered)
+
+ratings_sparce <- as(ratings_filtered,"dgCMatrix")
+get_favorite_cluster <- function(user_ratings, movie_cluster, threshold = 2.5) {
+  user_ratings <- as.numeric(user_ratings)
+  
+  liked_idx <- which(!is.na(user_ratings) & user_ratings >= threshold)
+  
+  if (length(liked_idx) == 0) return(NA)
+  
+  liked_clusters <- movie_cluster[liked_idx]
+  as.integer(names(which.max(table(liked_clusters))))
+}
+
+favorite_cluster <- sapply(1:nrow(ratings_sparce), function(u) {
+  get_favorite_cluster(ratings_sparce[u, ], movie_cluster, threshold = 2.5)
+})
+
+head(favorite_cluster)
+table(favorite_cluster, useNA = "ifany")
+
+sum(table(favorite_cluster))
+nrow(ratings_filtered)
+
+##age segmentation  at 35
+
+users_filtered <- users[valid_users, ]
+age_group <- ifelse(users_filtered$age >= 35, "old", "young")
+
+table(age_group)
+
+get_age_group_users <- function(user_idx, age_group) {
+  current_group <- age_group[user_idx]
+  which(age_group == current_group)
+}
+
+get_age_group_users(1, age_group)[1:10]
+
+```
+```{r}
+##Now we create the local recommender after all the previous steps
+
+# wir arbeiten hier sicherheitshalber mit einer normalen Matrix
+ratings_dense <- ratings_sparce
+
+# users passend zu ratings_filtered
+users_filtered <- users[valid_users, ]
+
+# age_group und favorite_cluster sollten schon existieren
+
+get_som_cf_scores_for_user <- function(user_idx,
+                                       ratings_dense,
+                                       age_group,
+                                       favorite_cluster,
+                                       movie_cluster) {
+  
+  same_age_users <- which(age_group == age_group[user_idx])
+  fav_cl <- favorite_cluster[user_idx]
+  
+  cat("user:", user_idx, "\n")
+  cat("favorite cluster:", fav_cl, "\n")
+  cat("same age users:", length(same_age_users), "\n")
+  
+  if (is.na(fav_cl)) {
+    cat("STOP: favorite cluster is NA\n")
+    return(rep(NA, ncol(ratings_dense)))
+  }
+  
+  cluster_items <- which(movie_cluster == fav_cl)
+  cat("cluster items:", length(cluster_items), "\n")
+  
+  if (length(cluster_items) < 2) {
+    cat("STOP: too few cluster items\n")
+    return(rep(NA, ncol(ratings_dense)))
+  }
+  
+  local_ratings <- ratings_dense[same_age_users, cluster_items, drop = FALSE]
+  cat("local_ratings before filtering:", dim(local_ratings), "\n")
+  
+  keep_users <- apply(local_ratings, 1, function(x) sum(!is.na(x)) >= 2)
+  keep_items <- apply(local_ratings, 2, function(x) sum(!is.na(x)) >= 2)
+  
+  cat("kept users:", sum(keep_users), "\n")
+  cat("kept items:", sum(keep_items), "\n")
+  
+  local_ratings <- local_ratings[keep_users, keep_items, drop = FALSE]
+  cat("local_ratings after filtering:", dim(local_ratings), "\n")
+  
+  if (nrow(local_ratings) < 2 || ncol(local_ratings) < 2) {
+    cat("STOP: local matrix too small after filtering\n")
+    return(rep(NA, ncol(ratings_dense)))
+  }
+  
+  active_user_name <- rownames(ratings_dense)[user_idx]
+  cat("active user in local matrix:", active_user_name %in% rownames(local_ratings), "\n")
+  
+  if (!(active_user_name %in% rownames(local_ratings))) {
+    cat("STOP: active user dropped\n")
+    return(rep(NA, ncol(ratings_dense)))
+  }
+  
+  local_rrm <- as(local_ratings, "realRatingMatrix")
+  local_svd_model <- Recommender(local_rrm, method = "SVD")
+  local_pred <- predict(local_svd_model, local_rrm, type = "ratings")
+  local_score_matrix <- as(local_pred, "dgCMatrix")
+  print(local_score_matrix[1:5,1:10])
+  active_scores <- local_score_matrix[rownames(local_ratings) == active_user_name, ]
+  print(local_score_matrix[1:5,1:10])
+  full_scores <- rep(NA, ncol(ratings_dense))
+  names(full_scores) <- colnames(ratings_dense)
+  full_scores[colnames(local_ratings)] <- active_scores
+  print(full_scores[1:20])
+  
+  
+  full_scores[!is.na(ratings_dense[user_idx, ])] <- NA
+  print(full_scores[1:20])
+  
+  cat("non-NA predictions after masking:", sum(!is.na(full_scores)), "\n\n")
+  
+  full_scores
+}
+
+
+
+som_cf_user1 <- get_som_cf_scores_for_user(
+  user_idx = 100,
+  ratings_dense  = ratings_dense ,
+  age_group = age_group,
+  favorite_cluster = favorite_cluster,
+  movie_cluster = movie_cluster
+)
+
+head(som_cf_user1)
+sum(!is.na(som_cf_user1))
+
+
+u <- 100
+fav_cl <- favorite_cluster[u]
+cluster_items <- which(movie_cluster == fav_cl)
+
+sum(!is.na(ratings_dense[u, cluster_items]))  # gesehen im Lieblingscluster
+sum(is.na(ratings_dense[u, cluster_items]))   # ungesehen im Lieblingscluster
+length(cluster_items)
+
+```
