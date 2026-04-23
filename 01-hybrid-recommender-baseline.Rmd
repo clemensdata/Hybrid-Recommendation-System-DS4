@@ -11,7 +11,7 @@ knitr::opts_chunk$set(echo = TRUE)
 
 ## R Markdown
 
-### 1. Imports and Setup
+### Imports and Setup
 ```{r message=FALSE}
 ##load data   ##from unit1
 library(recommenderlab)
@@ -34,7 +34,7 @@ users <- MovieLenseUser
 items <- MovieLenseMeta
 ```
 
-### 2. Filter
+### Filter
 
 Both items and users go through a filtering process to ensure data quality (lower sparsity).
 We keep the filtered ratings both as 'recommendarlab::realRatingMatrix' and normal numeric matrix.
