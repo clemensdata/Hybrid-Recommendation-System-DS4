@@ -1,5 +1,5 @@
 ---
-title: "Hybrid Model"
+title: "Hybrid Model - Baseline (Paper Replica)"
 author: "Clemens, Volki, Lara, Yaro, Alireza"
 date: "2026-04-15"
 output: html_document
@@ -11,15 +11,22 @@ knitr::opts_chunk$set(echo = TRUE)
 
 ## R Markdown
 
-
-```{r cars}
+### 1. Imports and Setup
+```{r message=FALSE}
 ##load data   ##from unit1
 library(recommenderlab)
 library(ggplot2)
 library(httr2)
 library(jsonlite)
+library(Matrix)
+library(text2vec)
+library(stopwords)
+library(textstem)
+library(kohonen)
 
+```
 
+```{r}
 data("MovieLense")
 
 ratings <- as(MovieLense, "matrix")
@@ -27,17 +34,26 @@ users <- MovieLenseUser
 items <- MovieLenseMeta
 ```
 
+### 2. Filter
 
-```{r cars}
+Both items and users go through a filtering process to ensure data quality (lower sparsity).
+We keep the filtered ratings both as 'recommendarlab::realRatingMatrix' and normal numeric matrix.
+
+```{r}
 ##prepare data as in unit 1   ##filtering
 valid_items <- apply(ratings, 2, function(x) sum(!is.na(x)) >= 20)
-ratings_filtered <- ratings[, valid_items]
+ratings_filtered <- ratings[, valid_items, drop = FALSE]
 
 valid_users <- apply(ratings_filtered, 1, function(r) sum(!is.na(r)) >= 20)
-ratings_filtered <- ratings_filtered[valid_users, ]
-ratings_filtered<-as(ratings_filtered, "realRatingMatrix")
-```
+ratings_filtered <- ratings_filtered[valid_users, , drop = FALSE]
 
+# keep a normal numeric matrix for manual operations
+ratings_matrix <- ratings_filtered
+
+# create recommenderlab object separately
+ratings_rrm <- as(ratings_matrix, "realRatingMatrix")
+
+```
 
 
 ```{r}
@@ -55,39 +71,31 @@ ratings_filtered<-as(ratings_filtered, "realRatingMatrix")
 #ratings_formatted <- as(ratings_norm, "realRatingMatrix")
 ```
 
-
-
+### Train CF model and make predictions (Component 1)
 
 ```{r}
-library(Matrix)
 ##step1: Train CF model and make predictions
 cf_svd_model <- Recommender(
-  ratings_filtered,
+  ratings_rrm,
   method = "SVD",
 )
-cf_svd_pred <- predict(cf_svd_model, ratings_filtered, type = "ratings" )    ###maybe change n to see if hybrid model works better
-cf_svd_pred
-class(cf_svd_pred)
+cf_svd_pred <- predict(cf_svd_model, ratings_rrm, type = "ratings" )    ###maybe change n to see if hybrid model works better
+# note: for predict() with type "ratings", no n arg is required
+# note: cf_svd_pred is of type 'realRatingMatrix'
+
 cf_score_matrix <- as(cf_svd_pred, "dgCMatrix")
-
-
-class(cf_score_matrix)
 
 as.matrix(cf_score_matrix[1:6, 1:5])
 
-
 ```
 
+### Content-based with tf-idf on movie titles only (Component 2)
 
 ```{r}
 ##step2: Content based with tf-idf on movie titles only    ##reuse tf-idf from unit2
 
-library(text2vec)
-library(stopwords)
-library(textstem)
-
 # --- movie titles statt descriptions ---
-movie_id <- colnames(ratings_filtered)
+movie_id <- colnames(ratings_matrix)
 text_clean <- MovieLenseMeta$title[valid_items]
 names(text_clean) <- movie_id
 
@@ -117,12 +125,12 @@ rownames(X_tfidf) <- movie_id
 
 ##################
 
-cbf_score_matrix <- matrix(NA, nrow = nrow(ratings_filtered), ncol = ncol(ratings_filtered))
-rownames(cbf_score_matrix) <- rownames(ratings_filtered)
-colnames(cbf_score_matrix) <- colnames(ratings_filtered)
+cbf_score_matrix <- matrix(NA, nrow = nrow(ratings_matrix), ncol = ncol(ratings_matrix))
+rownames(cbf_score_matrix) <- rownames(ratings_matrix)
+colnames(cbf_score_matrix) <- colnames(ratings_matrix)
 
-for (u in 1:nrow(ratings_filtered)) {
-  user_ratings <- ratings_filtered[u, ]
+for (u in 1:nrow(ratings_matrix)) {
+  user_ratings <- ratings_matrix[u, ]
   liked_idx <- which(!is.na(user_ratings) & user_ratings >= 2.5)
   
   if (length(liked_idx) == 0) next
@@ -143,6 +151,9 @@ dim(cf_score_matrix)   #### both have to be equal
 all(rownames(cf_score_matrix) == rownames(cbf_score_matrix))
 all(colnames(cf_score_matrix) == colnames(cbf_score_matrix))
 ```
+
+### Hybridization
+
 ```{r}
 ##step 3: hybridize both --> first normalize cf ratings so cf & cbf scores are between 0 and 1
 
@@ -170,6 +181,9 @@ length(top200_list[[1]])
 #colnames(hybrid_matrix)[top200_list[[1]]]  ###look at films
 
 ```
+
+### reevaluate results with SOM-CF
+
 ```{r}
 ##reevaluate results with SOM-CF
 #first create film genre matrix
@@ -190,17 +204,17 @@ colnames(items)
 movie_genre_matrix <- as.matrix(items_filtered[, genre_cols])
 
 # same order as ratings filtered
-rownames(movie_genre_matrix) <- colnames(ratings_filtered)
+rownames(movie_genre_matrix) <- colnames(ratings_matrix)
 
 dim(movie_genre_matrix)
 head(movie_genre_matrix)
 
-
 ```
+
+### SOM Training
+
 ```{r}
 ###train SOM
-#install.packages("kohonen")
-library(kohonen)
 
 set.seed(1)
 
@@ -252,12 +266,15 @@ head(movie_cluster)
 table(movie_cluster)
 
 ```
+
+
+
 ```{r}
 ##create favorit cluster for each user
 # favorite cluster for one user
-class(ratings_filtered)
+class(ratings_matrix)
 
-ratings_sparce <- as(ratings_filtered,"dgCMatrix")
+ratings_sparse <- as(ratings_matrix,"dgCMatrix")
 get_favorite_cluster <- function(user_ratings, movie_cluster, threshold = 2.5) {
   user_ratings <- as.numeric(user_ratings)
   
@@ -269,8 +286,8 @@ get_favorite_cluster <- function(user_ratings, movie_cluster, threshold = 2.5) {
   as.integer(names(which.max(table(liked_clusters))))
 }
 
-favorite_cluster <- sapply(1:nrow(ratings_sparce), function(u) {
-  get_favorite_cluster(ratings_sparce[u, ], movie_cluster, threshold = 2.5)
+favorite_cluster <- sapply(1:nrow(ratings_sparse), function(u) {
+  get_favorite_cluster(ratings_sparse[u, ], movie_cluster, threshold = 2.5)
 })
 
 head(favorite_cluster)
@@ -294,11 +311,13 @@ get_age_group_users <- function(user_idx, age_group) {
 get_age_group_users(1, age_group)[1:10]
 
 ```
+
+
 ```{r}
 ##Now we create the local recommender after all the previous steps
 
 # wir arbeiten hier sicherheitshalber mit einer normalen Matrix
-ratings_dense <- ratings_sparce
+ratings_dense <- ratings_sparse
 
 # users passend zu ratings_filtered
 users_filtered <- users[valid_users, ]
