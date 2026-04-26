@@ -317,7 +317,7 @@ get_age_group_users(1, age_group)[1:10]
 ##Now we create the local recommender after all the previous steps
 
 # wir arbeiten hier sicherheitshalber mit einer normalen Matrix
-ratings_dense <- ratings_sparse
+# ratings_dense <- as.matrix(ratings_sparse)
 
 # users passend zu ratings_filtered
 users_filtered <- users[valid_users, ]
@@ -325,7 +325,7 @@ users_filtered <- users[valid_users, ]
 # age_group und favorite_cluster sollten schon existieren
 
 get_som_cf_scores_for_user <- function(user_idx,
-                                       ratings_dense,
+                                       ratings_matrix,
                                        age_group,
                                        favorite_cluster,
                                        movie_cluster) {
@@ -339,7 +339,7 @@ get_som_cf_scores_for_user <- function(user_idx,
   
   if (is.na(fav_cl)) {
     cat("STOP: favorite cluster is NA\n")
-    return(rep(NA, ncol(ratings_dense)))
+    return(rep(NA, ncol(ratings_matrix)))
   }
   
   cluster_items <- which(movie_cluster == fav_cl)
@@ -347,10 +347,10 @@ get_som_cf_scores_for_user <- function(user_idx,
   
   if (length(cluster_items) < 2) {
     cat("STOP: too few cluster items\n")
-    return(rep(NA, ncol(ratings_dense)))
+    return(rep(NA, ncol(ratings_matrix)))
   }
   
-  local_ratings <- ratings_dense[same_age_users, cluster_items, drop = FALSE]
+  local_ratings <- ratings_matrix[same_age_users, cluster_items, drop = FALSE]
   cat("local_ratings before filtering:", dim(local_ratings), "\n")
   
   keep_users <- apply(local_ratings, 1, function(x) sum(!is.na(x)) >= 2)
@@ -364,31 +364,33 @@ get_som_cf_scores_for_user <- function(user_idx,
   
   if (nrow(local_ratings) < 2 || ncol(local_ratings) < 2) {
     cat("STOP: local matrix too small after filtering\n")
-    return(rep(NA, ncol(ratings_dense)))
+    return(rep(NA, ncol(ratings_matrix)))
   }
   
-  active_user_name <- rownames(ratings_dense)[user_idx]
+  active_user_name <- rownames(ratings_matrix)[user_idx]
   cat("active user in local matrix:", active_user_name %in% rownames(local_ratings), "\n")
   
   if (!(active_user_name %in% rownames(local_ratings))) {
     cat("STOP: active user dropped\n")
-    return(rep(NA, ncol(ratings_dense)))
+    return(rep(NA, ncol(ratings_matrix)))
   }
   
   local_rrm <- as(local_ratings, "realRatingMatrix")
   local_svd_model <- Recommender(local_rrm, method = "SVD")
   local_pred <- predict(local_svd_model, local_rrm, type = "ratings")
-  local_score_matrix <- as(local_pred, "dgCMatrix")
+  local_score_matrix <- as(local_pred, "matrix") # switch to martix type
   print(local_score_matrix[1:5,1:10])
   active_scores <- local_score_matrix[rownames(local_ratings) == active_user_name, ]
+  active_scores <- as.numeric(active_scores) # for a clearer output
+  names(active_scores) <- colnames(local_ratings) # for a clearer output
   print(local_score_matrix[1:5,1:10])
-  full_scores <- rep(NA, ncol(ratings_dense))
-  names(full_scores) <- colnames(ratings_dense)
+  full_scores <- rep(NA, ncol(ratings_matrix))
+  names(full_scores) <- colnames(ratings_matrix)
   full_scores[colnames(local_ratings)] <- active_scores
   print(full_scores[1:20])
   
   
-  full_scores[!is.na(ratings_dense[user_idx, ])] <- NA
+  full_scores[!is.na(ratings_matrix[user_idx, ])] <- NA
   print(full_scores[1:20])
   
   cat("non-NA predictions after masking:", sum(!is.na(full_scores)), "\n\n")
@@ -400,7 +402,7 @@ get_som_cf_scores_for_user <- function(user_idx,
 
 som_cf_user1 <- get_som_cf_scores_for_user(
   user_idx = 100,
-  ratings_dense  = ratings_dense ,
+  ratings_matrix  = ratings_matrix ,
   age_group = age_group,
   favorite_cluster = favorite_cluster,
   movie_cluster = movie_cluster
@@ -414,8 +416,8 @@ u <- 100
 fav_cl <- favorite_cluster[u]
 cluster_items <- which(movie_cluster == fav_cl)
 
-sum(!is.na(ratings_dense[u, cluster_items]))  # gesehen im Lieblingscluster
-sum(is.na(ratings_dense[u, cluster_items]))   # ungesehen im Lieblingscluster
+sum(!is.na(ratings_matrix[u, cluster_items]))  # gesehen im Lieblingscluster
+sum(is.na(ratings_matrix[u, cluster_items]))   # ungesehen im Lieblingscluster
 length(cluster_items)
 
 ```
