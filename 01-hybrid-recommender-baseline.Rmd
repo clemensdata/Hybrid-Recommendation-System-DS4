@@ -317,7 +317,7 @@ get_age_group_users(1, age_group)[1:10]
 ##Now we create the local recommender after all the previous steps
 
 # wir arbeiten hier sicherheitshalber mit einer normalen Matrix
-# ratings_dense <- as.matrix(ratings_sparse)
+# ratings_dense <- ratings_sparse # commented out, as we can use the ratings_matrix from initial filtering
 
 # users passend zu ratings_filtered
 users_filtered <- users[valid_users, ]
@@ -350,6 +350,13 @@ get_som_cf_scores_for_user <- function(user_idx,
     return(rep(NA, ncol(ratings_matrix)))
   }
   
+  # Print to ensure cluster has unseen movies for user
+  seen_items <- colnames(ratings_matrix)[!is.na(ratings_matrix[user_idx, ])]
+  candidate_items <- setdiff(colnames(ratings_matrix)[cluster_items], seen_items)
+  
+  cat("seen items by user:", length(seen_items), "\n")
+  cat("unseen items in favorite cluster:", length(candidate_items), "\n")
+  
   local_ratings <- ratings_matrix[same_age_users, cluster_items, drop = FALSE]
   cat("local_ratings before filtering:", dim(local_ratings), "\n")
   
@@ -377,7 +384,9 @@ get_som_cf_scores_for_user <- function(user_idx,
   
   local_rrm <- as(local_ratings, "realRatingMatrix")
   local_svd_model <- Recommender(local_rrm, method = "SVD")
-  local_pred <- predict(local_svd_model, local_rrm, type = "ratings")
+  local_pred <- predict(local_svd_model, local_rrm, type = "ratings") # returns 'realRatingMatrix'
+  # cat("class of local_pred: ")
+  # print(class(local_pred))
   local_score_matrix <- as(local_pred, "matrix") # switch to martix type
   print(local_score_matrix[1:5,1:10])
   active_scores <- local_score_matrix[rownames(local_ratings) == active_user_name, ]
