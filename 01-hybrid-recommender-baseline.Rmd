@@ -201,7 +201,7 @@ for (u in 1:nrow(train_matrix)) {
   user_profile <- colMeans(X_tfidf[liked_idx, , drop = FALSE])
   
   scores <- as.numeric(X_tfidf %*% user_profile)
-  scores[!is.na(user_ratings)] <- NA
+  scores[!is.na(user_ratings)] <- NA # enforce unseen-item filtering in CBF component
   
   cbf_score_matrix[u, ] <- scores
 }
@@ -432,7 +432,7 @@ get_som_cf_scores_for_user <- function(user_idx,
   full_scores[colnames(local_ratings)] <- active_scores
   # print(full_scores[1:20])
   
-  full_scores[!is.na(train_matrix[user_idx, ])] <- NA
+  full_scores[!is.na(train_matrix[user_idx, ])] <- NA # enforce unseen-item filtering in SOM-CF
   # print(full_scores[1:20])
   
   # cat("non-NA predictions after masking:", sum(!is.na(full_scores)), "\n\n")
@@ -508,11 +508,18 @@ SOM-CF re-ranks those candidates.
 
 ```{r}
 
+remove_seen_items <- function(scores, user_idx) {
+  seen_idx <- which(!is.na(train_matrix[user_idx, ]))
+  scores[seen_idx] <- NA
+  scores
+}
+
 get_final_hybrid_recommendations <- function(user_idx, hybrid_cf_cbf, som_cf_score_matrix,
                                              n = 10, shortlist_size = 200) {
   
   # get current user's scores
   base_scores <- hybrid_cf_cbf[user_idx, ]
+  base_scores <- remove_seen_items(base_scores, user_idx)
   # extract the top 200 for this user
   shortlist_ids <- names(sort(base_scores, decreasing = TRUE, na.last = NA))[1:shortlist_size]
   
@@ -666,29 +673,34 @@ one wrapper function per model (CF, CBF, SOM-CF, Hybrid (CF + CBF) and final)
 
 ```{r}
 
-get_cf_recommendations <- function(user_idx, k) {
-  scores <- cf_score_matrix[user_idx, ]
-  names(sort(scores, decreasing = TRUE, na.last = NA))[1:k]
+top_k_from_scores <- function(scores, k) {
+  scores <- scores[!is.na(scores)]
+  head(names(sort(scores, decreasing = TRUE)), k)
 }
 
+get_cf_recommendations <- function(user_idx, k) {
+  scores <- cf_score_matrix[user_idx, ]
+  scores <- remove_seen_items(scores, user_idx)
+  top_k_from_scores(scores, k)
+}
 
 get_cbf_recommendations <- function(user_idx, k) {
   scores <- cbf_score_matrix[user_idx, ]
-  names(sort(scores, decreasing = TRUE, na.last = NA))[1:k]
+  scores <- remove_seen_items(scores, user_idx)
+  top_k_from_scores(scores, k)
 }
-
 
 get_somcf_recommendations <- function(user_idx, k) {
   scores <- som_cf_score_matrix[user_idx, ]
-  names(sort(scores, decreasing = TRUE, na.last = NA))[1:k]
+  scores <- remove_seen_items(scores, user_idx)
+  top_k_from_scores(scores, k)
 }
-
 
 get_hybrid_recommendations <- function(user_idx, k) {
   scores <- hybrid_matrix[user_idx, ]
-  names(sort(scores, decreasing = TRUE, na.last = NA))[1:k]
+  scores <- remove_seen_items(scores, user_idx)
+  top_k_from_scores(scores, k)
 }
-
 
 get_final_recommendations <- function(user_idx, k) {
   get_final_hybrid_recommendations(
@@ -924,3 +936,21 @@ Sanity checks passed:
 - recommendations are not empty
 - relevant test items are being read correctly
 ```
+
+Sanity Check:
+Are there seen movies in the recommendations?
+
+```{r}
+
+for (u in 1:5) {
+  recs <- get_final_recommendations(u, 200)
+  seen <- colnames(train_matrix)[!is.na(train_matrix[u, ])]
+  
+  cat("\nUser:", u)
+  cat("\nSeen recommended?", any(recs %in% seen))
+  cat("\nBad items:", paste(intersect(recs, seen), collapse = ", "))
+  cat("\n")
+}
+
+```
+
