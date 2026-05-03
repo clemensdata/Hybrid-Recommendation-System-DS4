@@ -322,6 +322,88 @@ stopifnot(all(colnames(cf_score_matrix) == colnames(cbf_score_matrix)))
 names(extended_items)
 ```
 
+### Content-based with local-LLM embeddings (Component 2b)
+
+We replace the bag-of-words TF–IDF representation with dense semantic embeddings produced by a local LLM (`nomic-embed-text`, 768-dim, served by Ollama). Each movie is encoded from `title + ". " + description`. The downstream user-profile + cosine-similarity logic is identical to the TF-IDF block — only the vector space changes — so the two CBF variants can be compared head-to-head in the evaluation.
+
+The chunk is **cache-first**: it loads `X_emb_nomic.rds` from disk if present and only calls Ollama when forced (`options(rebuild_embeddings = TRUE)` or cache deleted). This lets teammates without a local Ollama instance knit the notebook end-to-end from the committed cache file.
+
+```{r}
+emb_cache <- "X_emb_nomic.rds"
+ollama_url <- Sys.getenv("OLLAMA_URL", "http://localhost:11434")
+rebuild_embeddings <- isTRUE(getOption("rebuild_embeddings", FALSE))
+
+cache_valid <- function(M, expected_ids) {
+  is.matrix(M) && nrow(M) == length(expected_ids) &&
+    !is.null(rownames(M)) && all(rownames(M) == expected_ids)
+}
+
+if (file.exists(emb_cache) && !rebuild_embeddings) {
+  X_emb <- readRDS(emb_cache)
+  if (!cache_valid(X_emb, movie_id)) {
+    stop("Cached X_emb_nomic.rds does not match current movie set. ",
+         "Delete the cache or set options(rebuild_embeddings = TRUE) and re-knit with Ollama running.")
+  }
+} else {
+  emb_text <- paste0(extended_items$title.x, ". ", extended_items$description)
+  empty <- is.na(emb_text) | nchar(trimws(emb_text)) == 0
+  emb_text[empty] <- as.character(extended_items$title.x)[empty]
+  names(emb_text) <- movie_id
+
+  embed_one <- function(txt, model = "nomic-embed-text") {
+    resp <- httr2::request(paste0(ollama_url, "/api/embeddings")) |>
+      httr2::req_body_json(list(model = model, prompt = txt)) |>
+      httr2::req_perform()
+    as.numeric(unlist(httr2::resp_body_json(resp)$embedding))
+  }
+
+  cat("Embedding", length(emb_text), "movies via", ollama_url, "\n")
+  X_emb <- matrix(NA_real_, nrow = length(emb_text), ncol = 768)
+  for (i in seq_along(emb_text)) {
+    X_emb[i, ] <- embed_one(emb_text[i])
+    if (i %% 100 == 0) cat("  ", i, "/", length(emb_text), "\n")
+  }
+  rownames(X_emb) <- movie_id
+
+  row_norm <- sqrt(rowSums(X_emb^2)); row_norm[row_norm == 0] <- 1
+  X_emb <- X_emb / row_norm
+
+  saveRDS(X_emb, emb_cache, compress = "xz")
+  cat("Saved", emb_cache, "(", round(file.info(emb_cache)$size / 1e6, 1), "MB)\n")
+}
+
+dim(X_emb)
+```
+
+```{r}
+# CBF score matrix using embeddings — mirrors the TF-IDF block above with X_emb instead of X_tfidf.
+cbf_emb_score_matrix <- matrix(NA, nrow = nrow(train_matrix), ncol = ncol(train_matrix))
+rownames(cbf_emb_score_matrix) <- rownames(ratings_matrix)
+colnames(cbf_emb_score_matrix) <- colnames(ratings_matrix)
+
+for (u in 1:nrow(train_matrix)) {
+  user_ratings <- train_matrix[u, ]
+  liked_idx <- which(!is.na(user_ratings) & user_ratings >= 2.5)
+  if (length(liked_idx) == 0) next
+
+  user_profile <- colMeans(X_emb[liked_idx, , drop = FALSE])
+  scores <- as.numeric(X_emb %*% user_profile)
+  scores[!is.na(user_ratings)] <- NA
+
+  cbf_emb_score_matrix[u, ] <- scores
+}
+
+stopifnot(all(rownames(cf_score_matrix) == rownames(cbf_emb_score_matrix)))
+stopifnot(all(colnames(cf_score_matrix) == colnames(cbf_emb_score_matrix)))
+
+# Quick semantic sanity check: nearest neighbours of one movie should be thematically related.
+sample_movie <- colnames(ratings_matrix)[1]
+sims <- as.numeric(X_emb %*% X_emb[sample_movie, ])
+names(sims) <- rownames(X_emb)
+cat("Top-5 nearest neighbours of '", sample_movie, "' (embedding cosine):\n", sep = "")
+print(head(sort(sims[names(sims) != sample_movie], decreasing = TRUE), 5))
+```
+
 ### SOM-CF (Component 3)
 
 #### reevaluate results with SOM-CF
@@ -596,6 +678,11 @@ as.matrix(cf_score_matrix_norm[1:6, 1:5])
 hybrid_matrix<-cf_score_matrix_norm+cbf_score_matrix
 as.matrix(hybrid_matrix[1:6, 1:5])
 
+# Parallel hybrid using the embedding-based CBF — same combination rule, different vector space for CBF.
+# Note: embedding cosines can be negative ([-1, 1]), unlike TF-IDF cosines on non-negative vectors ([0, 1]).
+hybrid_emb_matrix <- cf_score_matrix_norm + cbf_emb_score_matrix
+as.matrix(hybrid_emb_matrix[1:6, 1:5])
+
 ##get top 200 scores per user
 get_top_n <- function(scores, n = 200) {
   idx <- order(scores, decreasing = TRUE, na.last = NA)[1:n]
@@ -817,6 +904,30 @@ get_final_recommendations <- function(user_idx, k) {
   )
 }
 
+# --- Embedding-based variants ---
+
+get_cbf_emb_recommendations <- function(user_idx, k) {
+  scores <- cbf_emb_score_matrix[user_idx, ]
+  scores <- remove_seen_items(scores, user_idx)
+  top_k_from_scores(scores, k)
+}
+
+get_hybrid_emb_recommendations <- function(user_idx, k) {
+  scores <- hybrid_emb_matrix[user_idx, ]
+  scores <- remove_seen_items(scores, user_idx)
+  top_k_from_scores(scores, k)
+}
+
+get_final_emb_recommendations <- function(user_idx, k) {
+  get_final_hybrid_recommendations(
+    user_idx = user_idx,
+    hybrid_cf_cbf = hybrid_emb_matrix,
+    som_cf_score_matrix = som_cf_score_matrix,
+    n = k,
+    shortlist_size = 200
+  )
+}
+
 
 get_final_weighted <- function(user_idx, k) {
   
@@ -882,19 +993,30 @@ results_hybrid <- evaluate_recommender(get_hybrid_recommendations)
 results_final_paper_style <- evaluate_recommender(get_final_recommendations)
 results_final_weighted <- evaluate_recommender(get_final_weighted)
 
+# Embedding-based variants for direct comparison with TF-IDF
+results_cbf_emb <- evaluate_recommender(get_cbf_emb_recommendations)
+results_hybrid_emb <- evaluate_recommender(get_hybrid_emb_recommendations)
+results_final_emb_paper_style <- evaluate_recommender(get_final_emb_recommendations)
+
 results_cf$model <- "CF"
-results_cbf$model <- "CBF"
+results_cbf$model <- "CBF (TF-IDF)"
 results_somcf$model <- "SOM-CF"
-results_hybrid$model <- "Hybrid"
-results_final_paper_style$model <- "Final (paper style)"
+results_hybrid$model <- "Hybrid (TF-IDF)"
+results_final_paper_style$model <- "Final (paper style, TF-IDF)"
 results_final_weighted$model <- "Final (weighted)"
+results_cbf_emb$model <- "CBF (embeddings)"
+results_hybrid_emb$model <- "Hybrid (embeddings)"
+results_final_emb_paper_style$model <- "Final (paper style, embeddings)"
 
 all_results <- rbind(
   results_cf,
   results_cbf,
+  results_cbf_emb,
   results_somcf,
   results_hybrid,
+  results_hybrid_emb,
   results_final_paper_style,
+  results_final_emb_paper_style,
   results_final_weighted
 )
 
