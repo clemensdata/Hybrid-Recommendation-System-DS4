@@ -24,6 +24,7 @@ library(text2vec)
 library(stopwords)
 library(textstem)
 library(kohonen)
+library(dbscan)
 
 ```
 
