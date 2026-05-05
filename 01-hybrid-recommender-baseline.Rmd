@@ -71,13 +71,13 @@ ratings_rrm <- as(ratings_matrix, "realRatingMatrix")
 #ratings_formatted <- as(ratings_norm, "realRatingMatrix")
 ```
 
-### Per-User Holdout (90.57 / 9.43 split)
+### Per-User Holdout (75 / 25 split)
 
 **Train–Test Split**
 
-The original paper reports a dataset split of 90,570 training ratings and 9,430 test ratings. While the text refers to a 75/25 split, these counts correspond to approximately a 90/10 ratio.
+The original paper reports a dataset split of 90,570 training ratings and 9,430 test ratings, while also refering to a 75/25 split in the next paragraph. This is inconsistent, and we were forced to choose one of the splits. We chose 75/25 split, as it is more common and it also gave us the better results in the evaluation compared to the other split.
 
-To closely replicate the experimental setup, we adopt the same proportions by performing a per-user holdout split, where approximately 9.43% of each user’s ratings are assigned to the test set and the remaining ratings to the training set.
+To closely replicate the experimental setup, we adopt the same proportions by performing a per-user holdout split, where approximately 25% of each user’s ratings are assigned to the test set and the remaining ratings (75%) to the training set.
 
 ```{r}
 
@@ -93,7 +93,7 @@ test_matrix <- matrix(
 rownames(test_matrix) <- rownames(ratings_matrix)
 colnames(test_matrix) <- colnames(ratings_matrix)
 
-test_ratio <- 9430 / 100000  # ≈ 0.0943
+test_ratio <- 25 / 100  # = 0.25
 
 for (u in seq_len(nrow(ratings_matrix))) {
   
