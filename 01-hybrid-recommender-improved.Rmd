@@ -1,0 +1,1218 @@
+---
+title: "Hybrid Model - Improvements"
+author: "Clemens, Volki, Lara, Yaro, Alireza"
+date: "2026-04-15"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+### Imports and Setup
+
+```{r message=FALSE}
+##load data   ##from unit1
+library(recommenderlab)
+library(ggplot2)
+library(httr2)
+library(jsonlite)
+library(Matrix)
+library(text2vec)
+library(stopwords)
+library(textstem)
+library(kohonen)
+
+```
+
+```{r}
+data("MovieLense")
+
+ratings <- as(MovieLense, "matrix")
+users <- MovieLenseUser
+items <- MovieLenseMeta
+
+##also include dataset with movie contents   -->  needed for things like tf idf on descriptions and embeddings if possible
+movie_contents <- read.csv("movie_contents.csv")     ###need the csv in working directory
+
+
+head(movie_contents, 4)
+
+items$movie_id <- as.integer(rownames(items))
+sum(items$title %in% movie_contents$title)
+```
+
+### Filter
+
+Filter as in baseline reproduction but also combine with filtering for csv
+
+```{r}
+### --- START SYNCHRONIZED FILTER BLOCK ---
+
+# 1. Metadaten bereinigen
+# (Items und movie_contents vorab von bekannten Fehlerquellen bereinigen)
+items <- items[items$movie_id != 267, ] 
+movie_contents <- movie_contents[movie_contents$title != "unknown", ]
+
+# 2. Datensätze mergen
+# Nach dem Merge haben wir "title.x" (aus items) und "title.y" (aus movie_contents)
+extended_items <- merge(
+  items, 
+  movie_contents, 
+  by.x = "movie_id", 
+  by.y = "id",
+  all = FALSE
+)
+
+print(paste("Nach Merge übrig:", nrow(extended_items), "Filme"))
+
+# 3. Ratings-Matrix auf die Filme im gemergten Dataset reduzieren
+matrix_titles <- colnames(ratings)
+csv_titles <- as.character(extended_items$title.x)
+
+# Welche Titel aus der CSV sind in der Rating-Matrix vorhanden?
+common_titles <- intersect(matrix_titles, csv_titles)
+ratings_interim <- ratings[, common_titles, drop = FALSE]
+
+print(paste("In Matrix gefunden:", ncol(ratings_interim), "Filme"))
+
+# 4. Deine 20er-Regel anwenden (User und Items mit < 20 Ratings entfernen)
+valid_items <- apply(ratings_interim, 2, function(x) sum(!is.na(x)) >= 20)
+ratings_filtered <- ratings_interim[, valid_items, drop = FALSE]
+
+valid_users <- apply(ratings_filtered, 1, function(r) sum(!is.na(r)) >= 20)
+ratings_filtered <- ratings_filtered[valid_users, , drop = FALSE]
+
+print(paste("Nach 20er-Filter übrig:", ncol(ratings_filtered), "Filme,", nrow(ratings_filtered), "User"))
+
+# 5. FINALER SYNC (Hier war der Fehler!)
+# Wir nehmen die exakten Titel, die in der Matrix übrig geblieben sind
+final_titles <- colnames(ratings_filtered)
+
+# 5.1 Reduziere die Metadaten auf genau diese Titel
+extended_items <- extended_items[as.character(extended_items$title.x) %in% final_titles, ]
+
+# 5.2 GANZ WICHTIG: Sortiere die Metadaten in exakt derselben Reihenfolge wie die Spalten der Matrix!
+extended_items <- extended_items[match(final_titles, as.character(extended_items$title.x)), ]
+
+# 6. Objekte für Recommenderlab / Modellierung erstellen
+ratings_matrix <- ratings_filtered
+ratings_rrm <- as(ratings_matrix, "realRatingMatrix")
+
+# 7. Die 'movies' Liste für Content-Based Operationen erstellen
+# (Ich gehe davon aus, dass du 'parse_list' in deinem Skript vorher definiert hast)
+genre_cols <- setdiff(names(items), c("title", "year", "url", "movie_id"))
+
+
+
+parse_list <- function(s) {
+  if (is.null(s) || length(s) == 0 || is.na(s)) return(character(0))
+  s <- as.character(s)
+  s <- gsub("^\\s*\\[\\s*|\\s*\\]\\s*$", "", s)
+  s <- gsub("'", "", s, fixed = TRUE)
+  s <- trimws(s)
+  if (!nzchar(s)) return(character(0))
+  trimws(strsplit(s, ",")[[1]])
+}
+movies <- lapply(seq_len(nrow(extended_items)), function(i) {
+  r <- extended_items[i, ]
+  genre_vals <- as.integer(unlist(r[genre_cols], use.names = FALSE))
+  list(
+    movie_id    = as.integer(r[["movie_id"]]),
+    title       = as.character(r[["title.x"]]),
+    year        = as.integer(r[["year"]]),
+    genres      = as.character(genre_cols[genre_vals == 1]),
+    description = ifelse(is.na(r[["description"]]), "", as.character(r[["description"]])),
+    director    = parse_list(r[["director"]]),
+    writer      = parse_list(r[["writer"]]),
+    cast        = parse_list(r[["cast"]])
+  )
+})
+### --- ENDE SYNCHRONIZED FILTER BLOCK ---
+```
+
+```{r}
+##normalize ratings
+
+#ratings_norm <- ratings_filtered -
+#  matrix(
+#    rowMeans(ratings_filtered, na.rm = TRUE),
+#    ncol = ncol(ratings_filtered),
+#    nrow = nrow(ratings_filtered)
+#  )
+
+#clean_vals <- as.vector(ratings_norm)
+#clean_vals <- clean_vals[!is.na(clean_vals)]
+#ratings_formatted <- as(ratings_norm, "realRatingMatrix")
+```
+
+### Per-User Holdout (90.57 / 9.43 split)
+
+**Train–Test Split**
+
+The original paper reports a dataset split of 90,570 training ratings and 9,430 test ratings. While the text refers to a 75/25 split, these counts correspond to approximately a 90/10 ratio.
+
+To closely replicate the experimental setup, we adopt the same proportions by performing a per-user holdout split, where approximately 9.43% of each user’s ratings are assigned to the test set and the remaining ratings to the training set.
+
+```{r}
+
+set.seed(42)
+
+train_matrix <- ratings_matrix
+test_matrix <- matrix(
+  NA_real_,
+  nrow = nrow(ratings_matrix),
+  ncol = ncol(ratings_matrix)
+)
+
+rownames(test_matrix) <- rownames(ratings_matrix)
+colnames(test_matrix) <- colnames(ratings_matrix)
+
+test_ratio <- 9430 / 100000  # ≈ 0.0943
+
+for (u in seq_len(nrow(ratings_matrix))) {
+  
+  user_ratings_idx <- which(!is.na(ratings_matrix[u, ]))
+  
+  # skip users with too few ratings
+  if (length(user_ratings_idx) < 5) next
+  
+  n_test <- max(1, floor(test_ratio * length(user_ratings_idx)))
+  
+  test_idx <- sample(user_ratings_idx, size = n_test)
+  
+  # assign to test
+  test_matrix[u, test_idx] <- ratings_matrix[u, test_idx]
+  
+  # remove from train
+  train_matrix[u, test_idx] <- NA
+}
+
+keep_users <- rowCounts(as(train_matrix, "realRatingMatrix")) > 0
+# 2. Behalte nur Items, die nach dem Split noch mindestens 1 Rating haben
+keep_items <- colCounts(as(train_matrix, "realRatingMatrix")) > 0
+
+train_matrix_clean <- train_matrix[keep_users, keep_items]
+
+# Jetzt erst in das RRM Objekt umwandeln
+ratings_rrm_train <- as(train_matrix_clean, "realRatingMatrix")
+
+
+
+```
+
+#### Sanity Check
+
+```         
+Note about data:
+train_matrix = train all models
+test_matrix  = evaluate only
+ratings_matrix = full filtered reference only
+```
+
+```{r}
+cat("Train ratings:", sum(!is.na(train_matrix)), "\n")
+cat("Test ratings:", sum(!is.na(test_matrix)), "\n")
+cat("Total ratings:", sum(!is.na(ratings_matrix)), "\n")
+
+
+```
+
+### Train CF model and make predictions (Component 1)
+
+```{r}
+##step1: Train CF model and make predictions
+cf_svd_model <- Recommender(
+  ratings_rrm_train,
+  method = "SVD",
+)
+cf_svd_pred <- predict(cf_svd_model, ratings_rrm_train, type = "ratings" )    ###maybe change n to see if hybrid model works better
+# note: for predict() with type "ratings", no n arg is required
+# note: cf_svd_pred is of type 'realRatingMatrix'
+
+cf_score_matrix <- as(cf_svd_pred, "matrix")
+
+cf_score_matrix[1:6, 1:5]
+
+```
+
+### Content-based with tf-idf on movie titles only (Component 2)
+
+```{r}
+## step2: Content based with tf-idf on movie descriptions
+# 1. Spaltennamen der Matrix holen (das sind deine 870 IDs/Titel)
+movie_id <- colnames(ratings_matrix)
+
+# 2. Beschreibungen sicher extrahieren
+# Wir nutzen die Spalte 'description' und stellen sicher, dass es ein Vektor ist
+text_clean <- as.character(extended_items[["description"]])
+
+# --- DEBUG HILFE ---
+# Falls der Fehler wiederkommt, sagen uns diese Zeilen sofort warum:
+print(paste("Anzahl IDs in Matrix:", length(movie_id)))
+print(paste("Anzahl Beschreibungen in extended_items:", length(text_clean)))
+
+# 3. Namen zuweisen
+# Das funktioniert nur, wenn beide Längen exakt übereinstimmen
+if(length(text_clean) == length(movie_id)) {
+  names(text_clean) <- movie_id
+} else {
+  stop("Längen-Mismatch! Deine Matrix und deine Beschreibungen passen nicht zusammen.")
+}
+
+# optional: lemmatize (besonders sinnvoll bei längeren Beschreibungen)
+text_lemma <- textstem::lemmatize_strings(text_clean)
+
+it <- itoken(text_lemma, tokenizer = word_tokenizer, progressbar = FALSE)
+
+vocab <- create_vocabulary(it)
+# Bei Beschreibungen pruning etwas anpassen (term_count_min = 2 filtert sehr seltene Wörter raus)
+vocab <- prune_vocabulary(vocab, term_count_min = 2, doc_proportion_max = 0.5)
+vocab <- vocab[!vocab$term %in% stopwords::stopwords("en"), ]
+
+vectorizer <- vocab_vectorizer(vocab)
+dtm <- create_dtm(it, vectorizer)
+
+tfidf <- TfIdf$new()
+X_tfidf <- as.matrix(tfidf$fit_transform(dtm))
+
+# row-normalize (Cosinus-Ähnlichkeit vorbereiten)
+row_norm <- sqrt(rowSums(X_tfidf^2))
+row_norm[row_norm == 0] <- 1
+X_tfidf <- X_tfidf / row_norm
+
+rownames(X_tfidf) <- movie_id
+
+##################
+# Score Matrix berechnen
+
+cbf_score_matrix <- matrix(NA, nrow = nrow(train_matrix), ncol = ncol(train_matrix))
+rownames(cbf_score_matrix) <- rownames(ratings_matrix)
+colnames(cbf_score_matrix) <- colnames(ratings_matrix)
+
+for (u in 1:nrow(train_matrix)) {
+  user_ratings <- train_matrix[u, ]
+  # Filme, die der User im Training gut bewertet hat (Profilbildung)
+  liked_idx <- which(!is.na(user_ratings) & user_ratings >= 2.5)
+  
+  if (length(liked_idx) == 0) next
+  
+  # Das User-Profil ist der Durchschnitt der TF-IDF Vektoren seiner geliebten Filme
+  user_profile <- colMeans(X_tfidf[liked_idx, , drop = FALSE])
+  
+  # Scores berechnen (Cosinus-Ähnlichkeit zwischen Profil und allen Filmen)
+  scores <- as.numeric(X_tfidf %*% user_profile)
+  
+  # Bereits gesehene Filme im Training auf NA setzen
+  scores[!is.na(user_ratings)] <- NA 
+  
+  cbf_score_matrix[u, ] <- scores
+}
+
+# Finaler Check der Dimensionen
+print(dim(cbf_score_matrix))
+print(dim(cf_score_matrix))
+
+# Sanity Check: Sind die Zeilen und Spalten identisch?
+stopifnot(all(rownames(cf_score_matrix) == rownames(cbf_score_matrix)))
+stopifnot(all(colnames(cf_score_matrix) == colnames(cbf_score_matrix)))
+
+names(extended_items)
+```
+
+### Content-based with local-LLM embeddings (Component 2b)
+
+We replace the bag-of-words TF–IDF representation with dense semantic embeddings produced by a local LLM served via Ollama. Each movie is encoded from `title + ". " + description`. We compare two embedding models head-to-head:
+
+- **`nomic-embed-text`** — 768-dim, strong general-purpose retrieval baseline.
+- **`embeddinggemma`** — Google's small (~300M) embedding model, also 768-dim, trained with retrieval/STS objectives.
+
+The downstream user-profile + cosine-similarity logic is identical to the TF-IDF block — only the vector space changes — so all three CBF variants (TF-IDF, nomic, gemma) can be compared head-to-head in the evaluation.
+
+Chunks are **cache-first** (one cache file per model). Caches are loaded from disk if present; Ollama is only called when forced (`options(rebuild_embeddings = TRUE)` or cache deleted). This lets teammates without a local Ollama instance knit the notebook end-to-end from the committed cache files.
+
+```{r}
+ollama_url <- Sys.getenv("OLLAMA_URL", "http://localhost:11434")
+rebuild_embeddings <- isTRUE(getOption("rebuild_embeddings", FALSE))
+
+# Movie text used for both models — built once, reused for any model.
+emb_text <- paste0(extended_items$title.x, ". ", extended_items$description)
+empty <- is.na(emb_text) | nchar(trimws(emb_text)) == 0
+emb_text[empty] <- as.character(extended_items$title.x)[empty]
+names(emb_text) <- movie_id
+
+embed_one <- function(txt, model) {
+  resp <- httr2::request(paste0(ollama_url, "/api/embeddings")) |>
+    httr2::req_body_json(list(model = model, prompt = txt)) |>
+    httr2::req_perform()
+  as.numeric(unlist(httr2::resp_body_json(resp)$embedding))
+}
+
+cache_valid <- function(M, expected_ids) {
+  is.matrix(M) && nrow(M) == length(expected_ids) &&
+    !is.null(rownames(M)) && all(rownames(M) == expected_ids)
+}
+
+build_or_load_embeddings <- function(model_name, cache_path, ids, texts) {
+  if (file.exists(cache_path) && !rebuild_embeddings) {
+    X <- readRDS(cache_path)
+    if (!cache_valid(X, ids)) {
+      stop("Cached ", cache_path, " does not match current movie set. ",
+           "Delete the cache or set options(rebuild_embeddings = TRUE) and re-knit with Ollama running.")
+    }
+    cat("Loaded", cache_path, "from disk (", nrow(X), "x", ncol(X), ")\n")
+    return(X)
+  }
+
+  cat("Embedding", length(texts), "movies via", ollama_url, "with model '", model_name, "'\n", sep = "")
+  rows <- vector("list", length(texts))
+  for (i in seq_along(texts)) {
+    rows[[i]] <- embed_one(texts[i], model_name)
+    if (i %% 100 == 0) cat("  ", i, "/", length(texts), "\n")
+  }
+  X <- do.call(rbind, rows)
+  rownames(X) <- ids
+
+  row_norm <- sqrt(rowSums(X^2)); row_norm[row_norm == 0] <- 1
+  X <- X / row_norm
+
+  saveRDS(X, cache_path, compress = "xz")
+  cat("Saved", cache_path, "(", round(file.info(cache_path)$size / 1e6, 1), "MB)\n")
+  X
+}
+
+# Registry of embedding models. Add more rows here to compare more models.
+embedding_models <- list(
+  nomic = list(model = "nomic-embed-text", cache = "X_emb_nomic.rds"),
+  gemma = list(model = "embeddinggemma",   cache = "X_emb_gemma.rds")
+)
+
+X_emb <- lapply(embedding_models, function(m) {
+  build_or_load_embeddings(m$model, m$cache, movie_id, emb_text)
+})
+
+sapply(X_emb, dim)
+```
+
+```{r}
+# CBF score matrix using embeddings — mirrors the TF-IDF block above, but parameterised by embedding matrix.
+build_cbf_scores <- function(X) {
+  M <- matrix(NA, nrow = nrow(train_matrix), ncol = ncol(train_matrix),
+              dimnames = list(rownames(ratings_matrix), colnames(ratings_matrix)))
+  for (u in seq_len(nrow(train_matrix))) {
+    user_ratings <- train_matrix[u, ]
+    liked_idx <- which(!is.na(user_ratings) & user_ratings >= 2.5)
+    if (length(liked_idx) == 0) next
+
+    user_profile <- colMeans(X[liked_idx, , drop = FALSE])
+    scores <- as.numeric(X %*% user_profile)
+    scores[!is.na(user_ratings)] <- NA
+    M[u, ] <- scores
+  }
+  M
+}
+
+cbf_emb_score_matrix <- lapply(X_emb, build_cbf_scores)
+
+for (nm in names(cbf_emb_score_matrix)) {
+  stopifnot(all(rownames(cf_score_matrix) == rownames(cbf_emb_score_matrix[[nm]])))
+  stopifnot(all(colnames(cf_score_matrix) == colnames(cbf_emb_score_matrix[[nm]])))
+}
+
+# Semantic sanity check: nearest neighbours of one movie should be thematically related under each model.
+sample_movie <- colnames(ratings_matrix)[1]
+for (nm in names(X_emb)) {
+  X <- X_emb[[nm]]
+  sims <- as.numeric(X %*% X[sample_movie, ])
+  names(sims) <- rownames(X)
+  cat("Top-5 nearest neighbours of '", sample_movie, "' under '", nm, "':\n", sep = "")
+  print(head(sort(sims[names(sims) != sample_movie], decreasing = TRUE), 5))
+  cat("\n")
+}
+```
+
+### SOM-CF (Component 3)
+
+#### reevaluate results with SOM-CF
+
+```{r}
+##reevaluate results with SOM-CF
+#first create film genre matrix
+# gefilterte Filmdaten passend zu ratings_filtered
+
+
+# 1. Nutze direkt extended_items (da stehen nur noch die validen Filme drin)
+items_filtered <- extended_items
+
+# 2. Genre Spalten definieren (bleibt gleich)
+genre_cols <- c(
+  "Action", "Adventure", "Animation", "Children's", "Comedy", "Crime",
+  "Documentary", "Drama", "Fantasy", "Film-Noir", "Horror", "Musical",
+  "Mystery", "Romance", "Sci-Fi", "Thriller", "War", "Western"
+)
+
+# 3. Die Matrix erstellen
+# Wir nehmen die Daten direkt aus extended_items
+movie_genre_matrix <- as.matrix(items_filtered[, genre_cols])
+
+# 4. Zeilennamen setzen
+# Da wir im vorherigen Schritt extended_items exakt nach der ratings_matrix 
+# sortiert haben (match-Funktion), passt das jetzt 1:1!
+rownames(movie_genre_matrix) <- colnames(ratings_matrix)
+
+# Check
+dim(movie_genre_matrix)
+head(movie_genre_matrix)
+colnames(items_filtered)
+genre_cols %in% colnames(items_filtered)
+
+
+dim(movie_genre_matrix)
+head(movie_genre_matrix)
+
+```
+
+#### SOM Training
+
+```{r}
+###train SOM
+
+set.seed(1)
+
+str(movie_genre_matrix)
+sum(is.na(movie_genre_matrix))
+
+
+som_grid <- somgrid(xdim = 10, ydim = 10, topo = "rectangular")
+
+som_model <- som(
+  movie_genre_matrix,
+  grid = som_grid,
+  rlen = 1000,
+  alpha = c(0.9, 0.01)
+)
+
+x<-length(som_model$unit.classif)
+y<-head(som_model$unit.classif)
+z<-dim(som_model$codes[[1]])
+
+cat(x, y, z)
+
+
+
+##kmeans on SOM results
+som_codes <- som_model$codes[[1]]
+
+kmeans_model <- kmeans(
+  som_codes,
+  centers = 7,
+  nstart = 20
+)
+
+# Cluster for each SOM cell
+unit_cluster <- kmeans_model$cluster
+
+# each Film has  SOM-cell:
+film_unit <- som_model$unit.classif
+
+#  Cluster for each Films
+movie_cluster <- unit_cluster[film_unit]
+
+# add names from matrix
+names(movie_cluster) <- rownames(movie_genre_matrix)
+
+
+length(movie_cluster)
+head(movie_cluster)
+table(movie_cluster)
+
+```
+
+#### Create favorite cluster for each user
+
+```{r}
+##create favorit cluster for each user
+# favorite cluster for one user
+class(ratings_matrix)
+
+get_favorite_cluster <- function(user_ratings, movie_cluster, threshold = 2.5) {
+  user_ratings <- as.numeric(user_ratings)
+  
+  liked_idx <- which(!is.na(user_ratings) & user_ratings >= threshold)
+  
+  if (length(liked_idx) == 0) return(NA)
+  
+  liked_clusters <- movie_cluster[liked_idx]
+  as.integer(names(which.max(table(liked_clusters))))
+}
+
+favorite_cluster <- sapply(1:nrow(train_matrix), function(u) {
+  get_favorite_cluster(train_matrix[u, ], movie_cluster, threshold = 2.5)
+})
+
+head(favorite_cluster)
+table(favorite_cluster, useNA = "ifany")
+
+sum(table(favorite_cluster))
+nrow(ratings_filtered)
+
+##age segmentation  at 35
+
+users_filtered <- users[valid_users, ]
+age_group <- ifelse(users_filtered$age >= 35, "old", "young")
+
+table(age_group)
+
+get_age_group_users <- function(user_idx, age_group) {
+  current_group <- age_group[user_idx]
+  which(age_group == current_group)
+}
+
+get_age_group_users(1, age_group)[1:10]
+
+```
+
+#### Define function to get SOM-CF scores per User
+
+```{r}
+##Now we create the local recommender after all the previous steps
+
+get_som_cf_scores_for_user <- function(user_idx,
+                                       train_matrix,
+                                       age_group,
+                                       favorite_cluster,
+                                       movie_cluster) {
+  
+  same_age_users <- which(age_group == age_group[user_idx])
+  fav_cl <- favorite_cluster[user_idx]
+  
+  # cat("user:", user_idx, "\n")
+  # cat("favorite cluster:", fav_cl, "\n")
+  # cat("same age users:", length(same_age_users), "\n")
+  
+  if (is.na(fav_cl)) {
+    cat("STOP: favorite cluster is NA\n")
+    return(rep(NA, ncol(train_matrix)))
+  }
+  
+  cluster_items <- which(movie_cluster == fav_cl)
+  # cat("cluster items:", length(cluster_items), "\n")
+  
+  if (length(cluster_items) < 2) {
+    cat("STOP: too few cluster items\n")
+    return(rep(NA, ncol(train_matrix)))
+  }
+  
+  # Print to ensure cluster has unseen movies for user
+  seen_items <- colnames(train_matrix)[!is.na(train_matrix[user_idx, ])]
+  candidate_items <- setdiff(colnames(train_matrix)[cluster_items], seen_items)
+  
+  # cat("seen items by user:", length(seen_items), "\n")
+  # cat("unseen items in favorite cluster:", length(candidate_items), "\n")
+  
+  local_ratings <- train_matrix[same_age_users, cluster_items, drop = FALSE]
+  # cat("local_ratings before filtering:", dim(local_ratings), "\n")
+  
+  keep_users <- apply(local_ratings, 1, function(x) sum(!is.na(x)) >= 2)
+  keep_items <- apply(local_ratings, 2, function(x) sum(!is.na(x)) >= 2)
+  
+  # cat("kept users:", sum(keep_users), "\n")
+  # cat("kept items:", sum(keep_items), "\n")
+  
+  local_ratings <- local_ratings[keep_users, keep_items, drop = FALSE]
+  # cat("local_ratings after filtering:", dim(local_ratings), "\n")
+  
+  if (nrow(local_ratings) < 2 || ncol(local_ratings) < 2) {
+    cat("STOP: local matrix too small after filtering\n")
+    return(rep(NA, ncol(train_matrix)))
+  }
+  
+  active_user_name <- rownames(train_matrix)[user_idx]
+  # cat("active user in local matrix:", active_user_name %in% rownames(local_ratings), "\n")
+  
+  if (!(active_user_name %in% rownames(local_ratings))) {
+    cat("STOP: active user dropped\n")
+    return(rep(NA, ncol(train_matrix)))
+  }
+  
+  local_rrm <- as(local_ratings, "realRatingMatrix")
+  local_svd_model <- Recommender(local_rrm, method = "SVD")
+  local_pred <- predict(local_svd_model, local_rrm, type = "ratings") # returns 'realRatingMatrix'
+  # cat("class of local_pred: ")
+  # print(class(local_pred))
+  local_score_matrix <- as(local_pred, "matrix") # switch to matrix type
+  # print(local_score_matrix[1:5,1:10])
+  
+  active_scores <- local_score_matrix[rownames(local_ratings) == active_user_name, ]
+  active_scores <- as.numeric(active_scores) # for a clearer output
+  names(active_scores) <- colnames(local_ratings) # for a clearer output
+  # print(local_score_matrix[1:5,1:10])
+  
+  full_scores <- rep(NA, ncol(train_matrix))
+  names(full_scores) <- colnames(train_matrix)
+  full_scores[colnames(local_ratings)] <- active_scores
+  # print(full_scores[1:20])
+  
+  full_scores[!is.na(train_matrix[user_idx, ])] <- NA # enforce unseen-item filtering in SOM-CF
+  # print(full_scores[1:20])
+  
+  # cat("non-NA predictions after masking:", sum(!is.na(full_scores)), "\n\n")
+  
+  full_scores
+}
+
+```
+
+#### Create SOM-CF scores for all valid users
+
+```{r}
+
+som_cf_score_matrix <- matrix(
+  NA_real_,
+  nrow = nrow(train_matrix),
+  ncol = ncol(train_matrix)
+)
+
+rownames(som_cf_score_matrix) <- rownames(train_matrix)
+colnames(som_cf_score_matrix) <- colnames(train_matrix)
+
+for (u in seq_len(nrow(train_matrix))) {
+  som_cf_score_matrix[u, ] <- get_som_cf_scores_for_user(
+    user_idx = u,
+    train_matrix = train_matrix,
+    age_group = age_group,
+    favorite_cluster = favorite_cluster,
+    movie_cluster = movie_cluster
+  )
+}
+
+```
+
+### Hybridization
+
+#### Weighted approach: CF + CBF
+
+CF + CBF gives candidate movies (top 200).
+
+```{r}
+## hybridize CF + CBF --> first normalize cf ratings so cf & cbf scores are between 0 and 1
+
+cf_score_matrix_norm<- cf_score_matrix/5
+
+as.matrix(cf_score_matrix_norm[1:6, 1:5])
+
+##now add matrizes to get the hybrid score
+hybrid_matrix<-cf_score_matrix_norm+cbf_score_matrix
+as.matrix(hybrid_matrix[1:6, 1:5])
+
+# Parallel hybrid for each embedding model — same combination rule, different vector space for CBF.
+# Note: embedding cosines can be negative ([-1, 1]), unlike TF-IDF cosines on non-negative vectors ([0, 1]).
+hybrid_emb_matrix <- lapply(cbf_emb_score_matrix, function(cbf) cf_score_matrix_norm + cbf)
+as.matrix(hybrid_emb_matrix$nomic[1:6, 1:5])
+as.matrix(hybrid_emb_matrix$gemma[1:6, 1:5])
+
+##get top 200 scores per user
+get_top_n <- function(scores, n = 200) {
+  idx <- order(scores, decreasing = TRUE, na.last = NA)[1:n]
+  return(idx)
+}
+
+top200_list <- lapply(1:nrow(hybrid_matrix), function(u) {
+  scores <- hybrid_matrix[u, ]
+  order(scores, decreasing = TRUE, na.last = NA)[1:200]
+})
+top200_list[[1]]
+length(top200_list[[1]])
+#colnames(hybrid_matrix)[top200_list[[1]]]  ###look at films
+
+```
+
+#### Feature Segmentation: Re-rank by SOM-CF scores
+
+SOM-CF re-ranks those candidates.
+
+```{r}
+
+remove_seen_items <- function(scores, user_idx) {
+  seen_idx <- which(!is.na(train_matrix[user_idx, ]))
+  scores[seen_idx] <- NA
+  scores
+}
+
+get_final_hybrid_recommendations <- function(user_idx, hybrid_cf_cbf, som_cf_score_matrix,
+                                             n = 10, shortlist_size = 200) {
+  
+  # get current user's scores
+  base_scores <- hybrid_cf_cbf[user_idx, ]
+  base_scores <- remove_seen_items(base_scores, user_idx)
+  # extract the top 200 for this user
+  shortlist_ids <- names(sort(base_scores, decreasing = TRUE, na.last = NA))[1:shortlist_size]
+  
+  # get som_cf_scores for user's 200 shortlisted items
+  som_scores <- som_cf_score_matrix[user_idx, shortlist_ids]
+  # Re-ranking of the 200 shortlist based on SOM-CF
+  final_ids <- names(sort(som_scores, decreasing = TRUE, na.last = NA))[1:n]
+  
+  final_ids
+}
+
+
+```
+
+### Evaluation
+
+The paper evaluates the model using Precision, Recall, and F-measure. As the exact recommendation list size (K) is not explicitly defined, we adopt a standard top-K evaluation (K = 5 and 10), which is common practice in recommender systems.
+
+```{r}
+
+recall_at_k <- function(recommended, relevant, k = 10) {
+  if (length(relevant) == 0) return(NA_real_)
+  recommended_k <- head(recommended, k)
+  sum(recommended_k %in% relevant) / length(relevant)
+}
+
+precision_at_k <- function(recommended, relevant, k = 10) {
+  if (length(recommended) == 0) return(0)
+  recommended_k <- head(recommended, k)
+  sum(recommended_k %in% relevant) / k
+}
+
+f1_at_k <- function(precision, recall) {
+  if (is.na(precision) || is.na(recall)) return(NA_real_)
+  if (precision + recall == 0) return(0)
+  2 * precision * recall / (precision + recall)
+}
+
+```
+
+```{r}
+
+# k_values <- c(5, 10)
+# 
+# evaluation_results <- data.frame(
+#   k = numeric(),
+#   precision = numeric(),
+#   recall = numeric(),
+#   f1 = numeric()
+# )
+# 
+# for (k in k_values) {
+#   
+#   precisions <- c()
+#   recalls <- c()
+#   f1s <- c()
+#   
+#   for (u in seq_len(nrow(train_matrix))) {
+#     
+#     recs <- get_final_hybrid_recommendations(
+#       user_idx = u,
+#       hybrid_cf_cbf = hybrid_matrix,
+#       som_cf_score_matrix = som_cf_score_matrix,
+#       n = k,
+#       shortlist_size = 200
+#     )
+#     
+#     relevant_idx <- which(!is.na(test_matrix[u, ]) & test_matrix[u, ] >= 2.5)
+#     relevant <- colnames(test_matrix)[relevant_idx]
+#     
+#     if (length(relevant) == 0) next
+#     
+#     p <- precision_at_k(recs, relevant, k)
+#     r <- recall_at_k(recs, relevant, k)
+#     f <- f1_at_k(p, r)
+#     
+#     precisions <- c(precisions, p)
+#     recalls <- c(recalls, r)
+#     f1s <- c(f1s, f)
+#   }
+#   
+#   evaluation_results <- rbind(
+#     evaluation_results,
+#     data.frame(
+#       k = k,
+#       precision = mean(precisions, na.rm = TRUE),
+#       recall = mean(recalls, na.rm = TRUE),
+#       f1 = mean(f1s, na.rm = TRUE),
+#       evaluated_users = length(f1s)
+#     )
+#   )
+# }
+# 
+# evaluation_results
+
+```
+
+```{r}
+
+evaluate_recommender <- function(get_recs_fun, k_values = c(5, 10)) {
+  
+  results <- data.frame()
+  
+  for (k in k_values) {
+    
+    precisions <- c()
+    recalls <- c()
+    f1s <- c()
+    
+    for (u in seq_len(nrow(train_matrix))) {
+      
+      recs <- get_recs_fun(u, k)
+      
+      relevant_idx <- which(!is.na(test_matrix[u, ]) & test_matrix[u, ] >= 2.5)
+      relevant <- colnames(test_matrix)[relevant_idx]
+      
+      if (length(relevant) == 0) next
+      
+      p <- precision_at_k(recs, relevant, k)
+      r <- recall_at_k(recs, relevant, k)
+      f <- f1_at_k(p, r)
+      
+      precisions <- c(precisions, p)
+      recalls <- c(recalls, r)
+      f1s <- c(f1s, f)
+    }
+    
+    results <- rbind(
+      results,
+      data.frame(
+        k = k,
+        precision = mean(precisions, na.rm = TRUE),
+        recall = mean(recalls, na.rm = TRUE),
+        f1 = mean(f1s, na.rm = TRUE),
+        evaluated_users = length(f1s)
+      )
+    )
+  }
+  
+  results
+}
+
+```
+
+one wrapper function per model (CF, CBF, SOM-CF, Hybrid (CF + CBF) and final)
+
+```{r}
+
+top_k_from_scores <- function(scores, k) {
+  scores <- scores[!is.na(scores)]
+  head(names(sort(scores, decreasing = TRUE)), k)
+}
+
+get_cf_recommendations <- function(user_idx, k) {
+  scores <- cf_score_matrix[user_idx, ]
+  scores <- remove_seen_items(scores, user_idx)
+  top_k_from_scores(scores, k)
+}
+
+get_cbf_recommendations <- function(user_idx, k) {
+  scores <- cbf_score_matrix[user_idx, ]
+  scores <- remove_seen_items(scores, user_idx)
+  top_k_from_scores(scores, k)
+}
+
+get_somcf_recommendations <- function(user_idx, k) {
+  scores <- som_cf_score_matrix[user_idx, ]
+  scores <- remove_seen_items(scores, user_idx)
+  top_k_from_scores(scores, k)
+}
+
+get_hybrid_recommendations <- function(user_idx, k) {
+  scores <- hybrid_matrix[user_idx, ]
+  scores <- remove_seen_items(scores, user_idx)
+  top_k_from_scores(scores, k)
+}
+
+get_final_recommendations <- function(user_idx, k) {
+  get_final_hybrid_recommendations(
+    user_idx = user_idx,
+    hybrid_cf_cbf = hybrid_matrix,
+    som_cf_score_matrix = som_cf_score_matrix,
+    n = k,
+    shortlist_size = 200
+  )
+}
+
+# --- Embedding-based variants (one set of wrappers per registered embedding model) ---
+
+make_cbf_emb_recommender <- function(cbf_mat) {
+  function(user_idx, k) {
+    scores <- cbf_mat[user_idx, ]
+    scores <- remove_seen_items(scores, user_idx)
+    top_k_from_scores(scores, k)
+  }
+}
+
+make_hybrid_emb_recommender <- function(hybrid_mat) {
+  function(user_idx, k) {
+    scores <- hybrid_mat[user_idx, ]
+    scores <- remove_seen_items(scores, user_idx)
+    top_k_from_scores(scores, k)
+  }
+}
+
+make_final_emb_recommender <- function(hybrid_mat) {
+  function(user_idx, k) {
+    get_final_hybrid_recommendations(
+      user_idx = user_idx,
+      hybrid_cf_cbf = hybrid_mat,
+      som_cf_score_matrix = som_cf_score_matrix,
+      n = k,
+      shortlist_size = 200
+    )
+  }
+}
+
+get_cbf_emb_recommendations    <- lapply(cbf_emb_score_matrix, make_cbf_emb_recommender)
+get_hybrid_emb_recommendations <- lapply(hybrid_emb_matrix,    make_hybrid_emb_recommender)
+get_final_emb_recommendations  <- lapply(hybrid_emb_matrix,    make_final_emb_recommender)
+
+
+get_final_weighted <- function(user_idx, k) {
+  
+  base_scores <- hybrid_matrix[user_idx, ]
+  shortlist_ids <- names(sort(base_scores, decreasing = TRUE))[1:200]
+  
+  som_scores <- som_cf_score_matrix[user_idx, shortlist_ids]
+  som_scores[is.na(som_scores)] <- 0
+  
+  combined_scores <- base_scores[shortlist_ids] + som_scores
+  
+  names(sort(combined_scores, decreasing = TRUE))[1:k]
+}
+
+
+make_final_weighted <- function(beta) {
+  function(user_idx, k) {
+    
+    base_scores <- hybrid_matrix[user_idx, ]
+    shortlist_ids <- names(sort(base_scores, decreasing = TRUE))[1:200]
+    
+    som_scores <- som_cf_score_matrix[user_idx, shortlist_ids]
+    som_scores[is.na(som_scores)] <- 0
+    
+    combined_scores <- base_scores[shortlist_ids] + beta * som_scores
+    
+    names(sort(combined_scores, decreasing = TRUE))[1:k]
+  }
+}
+
+rmse <- function(predicted, actual) {
+  sqrt(mean((predicted - actual)^2, na.rm = TRUE))
+}
+
+compute_rmse <- function(pred_matrix, test_matrix) {
+  
+  preds <- c()
+  actuals <- c()
+  
+  for (u in seq_len(nrow(test_matrix))) {
+    for (i in seq_len(ncol(test_matrix))) {
+      
+      if (!is.na(test_matrix[u, i])) {
+        preds <- c(preds, pred_matrix[u, i])
+        actuals <- c(actuals, test_matrix[u, i])
+      }
+    }
+  }
+  
+  rmse(preds, actuals)
+}
+
+```
+
+#### Results
+
+```{r}
+
+results_cf <- evaluate_recommender(get_cf_recommendations)
+results_cbf <- evaluate_recommender(get_cbf_recommendations)
+results_somcf <- evaluate_recommender(get_somcf_recommendations)
+results_hybrid <- evaluate_recommender(get_hybrid_recommendations)
+results_final_paper_style <- evaluate_recommender(get_final_recommendations)
+results_final_weighted <- evaluate_recommender(get_final_weighted)
+
+results_cf$model <- "CF"
+results_cbf$model <- "CBF (TF-IDF)"
+results_somcf$model <- "SOM-CF"
+results_hybrid$model <- "Hybrid (TF-IDF)"
+results_final_paper_style$model <- "Final (paper style, TF-IDF)"
+results_final_weighted$model <- "Final (weighted)"
+
+# Embedding-based variants for direct comparison with TF-IDF — one row group per registered embedding model.
+emb_results <- list()
+for (nm in names(embedding_models)) {
+  r_cbf    <- evaluate_recommender(get_cbf_emb_recommendations[[nm]])
+  r_hybrid <- evaluate_recommender(get_hybrid_emb_recommendations[[nm]])
+  r_final  <- evaluate_recommender(get_final_emb_recommendations[[nm]])
+  r_cbf$model    <- paste0("CBF (", nm, ")")
+  r_hybrid$model <- paste0("Hybrid (", nm, ")")
+  r_final$model  <- paste0("Final (paper style, ", nm, ")")
+  emb_results[[nm]] <- rbind(r_cbf, r_hybrid, r_final)
+}
+
+all_results <- rbind(
+  results_cf,
+  results_cbf,
+  do.call(rbind, lapply(emb_results, function(x) x[grepl("^CBF", x$model), ])),
+  results_somcf,
+  results_hybrid,
+  do.call(rbind, lapply(emb_results, function(x) x[grepl("^Hybrid", x$model), ])),
+  results_final_paper_style,
+  do.call(rbind, lapply(emb_results, function(x) x[grepl("^Final", x$model), ])),
+  results_final_weighted
+)
+rownames(all_results) <- NULL
+
+all_results
+
+```
+
+```{r}
+
+betas <- c(0, 0.05, 0.1, 0.25, 0.5, 1)
+
+beta_results <- data.frame()
+
+for (b in betas) {
+  res <- evaluate_recommender(make_final_weighted(b))
+  res$beta <- b
+  beta_results <- rbind(beta_results, res)
+}
+
+beta_results
+
+beta_plot_data <- subset(beta_results, k == 10)
+
+ggplot(beta_plot_data, aes(x = beta, y = f1)) +
+  geom_line() +
+  geom_point(size = 3) +
+  labs(
+    title = "Effect of SOM-CF Weight on Final Hybrid Performance",
+    subtitle = "F1@10 decreases as the SOM-CF component receives more weight",
+    x = expression(beta ~ "(SOM-CF weight)"),
+    y = "F1@10"
+  ) +
+  theme_minimal()
+
+```
+
+```         
+Interpretation of Results
+
+The plot shows the impact of the SOM-CF component on the final hybrid model performance. As the weight parameter β increases, giving more importance to SOM-CF scores, the F1@10 score consistently decreases.
+
+The best performance is achieved at β = 0, which corresponds to the pure CF + CBF hybrid model without any contribution from SOM-CF. Even a small inclusion of SOM-CF (β = 0.05) leads to a noticeable drop in performance, and the degradation continues as the weight increases.
+
+This indicates that, in our implementation, the SOM-CF component does not provide useful additional signal and instead introduces noise into the ranking. As a result, the hybrid model performs best without incorporating SOM-CF.
+```
+
+```{r}
+
+rmse_cf <- compute_rmse(cf_score_matrix, test_matrix)
+rmse_somcf <- compute_rmse(som_cf_score_matrix, test_matrix)
+
+rmse_cf
+rmse_somcf
+
+```
+
+```         
+RMSE Evaluation
+
+The Root Mean Squared Error (RMSE) was computed to evaluate the accuracy of predicted ratings for the CF and SOM-CF models. The results are shown below:
+
+CF: 0.9169
+SOM-CF: 0.9206
+
+Contrary to the claims made in the original paper, the SOM-CF model does not improve prediction accuracy. Instead, it results in a slightly higher RMSE, indicating worse performance.
+```
+
+#### Summary Table
+
+```{r}
+
+summary_table <- data.frame(
+  Model = c("CF", "SOM-CF", "Hybrid (CF+CBF)", "Final (with SOM)"),
+  RMSE = c(0.9169, 0.9206, NA, NA),
+  F1_at_10 = c(0.0459, 0.0354, 0.0510, 0.0339),
+  Key_Observation = c(
+    "Strong baseline",
+    "Worse than CF",
+    "Best overall performance",
+    "Performance decreases with SOM"
+  )
+)
+
+summary_table
+
+```
+
+### Discussion
+
+Across both evaluation metrics (RMSE and [F1\@k](mailto:F1@k){.email}), the SOM-CF component consistently underperforms compared to the standard CF model. Furthermore, incorporating SOM-CF into the hybrid recommendation pipeline leads to a degradation in recommendation quality.
+
+These findings suggest that the effectiveness of the SOM-based enhancement is either highly sensitive to implementation details or not robust under the current experimental setup. Additionally, the lack of detailed methodological specifications in the paper (e.g., score normalization and integration strategy) may contribute to the difficulty in reproducing the reported improvements.
+
+**Why did the SOM-CF component fail to improve performance?**
+
+Although the original paper claims that the Self-Organizing Map (SOM) enhances collaborative filtering, our experimental results do not support this conclusion. Across both evaluation metrics (RMSE and [F1\@k](mailto:F1@k){.email}), the SOM-CF model consistently underperforms compared to the standard CF baseline.
+
+One possible explanation is that the SOM-based clustering introduces noise by grouping items in a way that does not align well with user preferences. Since the SOM operates purely on item features (e.g., genres), it may fail to capture latent user-item interactions that are effectively modeled by matrix factorization (SVD).
+
+Additionally, the final hybridization step in the paper is under-specified. The reranking strategy based solely on SOM-CF scores can override strong signals from the CF+CBF hybrid model, leading to degraded recommendation quality. Our experiments show that even small contributions from SOM-CF negatively impact performance.
+
+Overall, these findings suggest that the SOM-CF component is not robust in this setting and does not provide meaningful improvements over simpler hybrid approaches.
+
+### Sanity Check
+
+```{r}
+
+for (u in 1:5) {
+  recs <- get_final_hybrid_recommendations(
+    user_idx = u,
+    hybrid_cf_cbf = hybrid_matrix,
+    som_cf_score_matrix = som_cf_score_matrix,
+    n = 10,
+    shortlist_size = 200
+  )
+  
+  relevant_idx <- which(!is.na(test_matrix[u, ]) & test_matrix[u, ] >= 2.5)
+  relevant <- colnames(test_matrix)[relevant_idx]
+  
+  hits <- recs[recs %in% relevant]
+  
+  cat("\nUser:", u)
+  cat("\nRecommended:", paste(recs, collapse = ", "))
+  cat("\nRelevant:", paste(relevant, collapse = ", "))
+  cat("\nHits:", paste(hits, collapse = ", "))
+  cat("\n#hits:", length(hits), "\n")
+}
+
+```
+
+```         
+Sanity checks passed:
+
+- hits are correctly detected
+- zero-hit users stay in evaluation
+- recommendations are not empty
+- relevant test items are being read correctly
+```
+
+Sanity Check: Are there seen movies in the recommendations?
+
+```{r}
+
+for (u in 1:5) {
+  recs <- get_final_recommendations(u, 200)
+  seen <- colnames(train_matrix)[!is.na(train_matrix[u, ])]
+  
+  cat("\nUser:", u)
+  cat("\nSeen recommended?", any(recs %in% seen))
+  cat("\nBad items:", paste(intersect(recs, seen), collapse = ", "))
+  cat("\n")
+}
+
+```
