@@ -513,21 +513,118 @@ kmeans_model <- kmeans(
 )
 
 # Cluster for each SOM cell
-unit_cluster <- kmeans_model$cluster
+unit_cluster_kmeans <- kmeans_model$cluster
 
 # each Film has  SOM-cell:
 film_unit <- som_model$unit.classif
 
 #  Cluster for each Films
-movie_cluster <- unit_cluster[film_unit]
+movie_cluster_kmeans <- unit_cluster[film_unit]
 
 # add names from matrix
-names(movie_cluster) <- rownames(movie_genre_matrix)
+names(movie_cluster_kmeans) <- rownames(movie_genre_matrix)
 
+cat("\nk-means movie cluster distribution:\n")
+print(table(movie_cluster_kmeans))
 
-length(movie_cluster)
-head(movie_cluster)
-table(movie_cluster)
+# DBSCAN clustering 
+
+eps_values <- c(0.3, 0.5, 0.7, 0.9, 1.1, 1.3, 1.5, 2.0, 2.5, 3.0)
+minPts_values <- c(2, 3, 4)
+
+dbscan_summary <- data.frame()
+
+for (m in minPts_values) {
+  for (e in eps_values) {
+    
+    temp_model <- dbscan(
+      som_codes,
+      eps = e,
+      minPts = m
+    )
+    
+    temp_clusters <- temp_model$cluster
+    
+    dbscan_summary <- rbind(
+      dbscan_summary,
+      data.frame(
+        eps = e,
+        minPts = m,
+        n_clusters = length(setdiff(unique(temp_clusters), 0)),
+        n_noise_cells = sum(temp_clusters == 0),
+        total_cells = length(temp_clusters)
+      )
+    )
+  }
+}
+
+dbscan_summary
+
+# Chosen DBSCAN parameters
+eps_value <- 0.7
+minPts_dbscan <- 2
+
+dbscan_model <- dbscan(
+  som_codes,
+  eps = eps_value,
+  minPts = minPts_dbscan
+)
+
+unit_cluster_dbscan <- dbscan_model$cluster
+
+movie_cluster_dbscan <- unit_cluster_dbscan[film_unit]
+names(movie_cluster_dbscan) <- rownames(movie_genre_matrix)
+
+cat("\nDBSCAN SOM-cell cluster distribution:\n")
+print(table(unit_cluster_dbscan))
+
+# HDBSCAN clustering
+
+minPts_hdbscan_values <- c(2, 3, 4, 5, 8, 10)
+
+hdbscan_summary <- data.frame()
+
+for (m in minPts_hdbscan_values) {
+  
+  temp_model <- hdbscan(
+    som_codes,
+    minPts = m
+  )
+  
+  temp_clusters <- temp_model$cluster
+  
+  hdbscan_summary <- rbind(
+    hdbscan_summary,
+    data.frame(
+      minPts = m,
+      n_clusters = length(setdiff(unique(temp_clusters), 0)),
+      n_noise_cells = sum(temp_clusters == 0),
+      total_cells = length(temp_clusters)
+    )
+  )
+}
+
+hdbscan_summary
+
+# Chosen HDBSCAN parameter
+minPts_hdbscan <- 2
+
+hdbscan_model <- hdbscan(
+  som_codes,
+  minPts = minPts_hdbscan
+)
+
+unit_cluster_hdbscan <- hdbscan_model$cluster
+
+movie_cluster_hdbscan <- unit_cluster_hdbscan[film_unit]
+names(movie_cluster_hdbscan) <- rownames(movie_genre_matrix)
+
+cat("\nHDBSCAN SOM-cell cluster distribution:\n")
+print(table(unit_cluster_hdbscan))
+
+# The old variables still point to the k-means version.
+unit_cluster <- unit_cluster_kmeans
+movie_cluster <- movie_cluster_kmeans
 
 ```
 
@@ -549,17 +646,32 @@ get_favorite_cluster <- function(user_ratings, movie_cluster, threshold = 2.5) {
   as.integer(names(which.max(table(liked_clusters))))
 }
 
-favorite_cluster <- sapply(1:nrow(train_matrix), function(u) {
+favorite_cluster_kmeans <- sapply(1:nrow(train_matrix), function(u) {
   get_favorite_cluster(train_matrix[u, ], movie_cluster, threshold = 2.5)
 })
 
-head(favorite_cluster)
-table(favorite_cluster, useNA = "ifany")
+favorite_cluster_dbscan <- sapply(seq_len(nrow(train_matrix)), function(u) {
+  get_favorite_cluster(train_matrix[u, ], movie_cluster_dbscan, threshold = 2.5)
+})
 
-sum(table(favorite_cluster))
+favorite_cluster_hdbscan <- sapply(seq_len(nrow(train_matrix)), function(u) {
+  get_favorite_cluster(train_matrix[u, ], movie_cluster_hdbscan, threshold = 2.5)
+})
+cat("\nFavorite clusters k-means:\n")
+print(table(favorite_cluster_kmeans, useNA = "ifany"))
+
+cat("\nFavorite clusters DBSCAN:\n")
+print(table(favorite_cluster_dbscan, useNA = "ifany"))
+
+cat("\nFavorite clusters HDBSCAN:\n")
+print(table(favorite_cluster_hdbscan, useNA = "ifany"))
+
 nrow(ratings_filtered)
 
-##age segmentation  at 35
+# The old favorite_cluster variable still points to k-means.
+favorite_cluster <- favorite_cluster_kmeans
+
+## age segmentation at 35
 
 users_filtered <- users[valid_users, ]
 age_group <- ifelse(users_filtered$age >= 35, "old", "young")
@@ -670,24 +782,69 @@ get_som_cf_scores_for_user <- function(user_idx,
 
 ```{r}
 
-som_cf_score_matrix <- matrix(
+som_cf_score_matrix_kmeans <- matrix(
   NA_real_,
   nrow = nrow(train_matrix),
   ncol = ncol(train_matrix)
 )
 
-rownames(som_cf_score_matrix) <- rownames(train_matrix)
-colnames(som_cf_score_matrix) <- colnames(train_matrix)
+rownames(som_cf_score_matrix_kmeans) <- rownames(train_matrix)
+colnames(som_cf_score_matrix_kmeans) <- colnames(train_matrix)
 
 for (u in seq_len(nrow(train_matrix))) {
-  som_cf_score_matrix[u, ] <- get_som_cf_scores_for_user(
+  som_cf_score_matrix_kmeans[u, ] <- get_som_cf_scores_for_user(
     user_idx = u,
     train_matrix = train_matrix,
     age_group = age_group,
-    favorite_cluster = favorite_cluster,
-    movie_cluster = movie_cluster
+    favorite_cluster = favorite_cluster_kmeans,
+    movie_cluster = movie_cluster_kmeans
   )
 }
+
+# SOM-CF scores with DBSCAN clusters
+
+som_cf_score_matrix_dbscan <- matrix(
+  NA_real_,
+  nrow = nrow(train_matrix),
+  ncol = ncol(train_matrix)
+)
+
+rownames(som_cf_score_matrix_dbscan) <- rownames(train_matrix)
+colnames(som_cf_score_matrix_dbscan) <- colnames(train_matrix)
+
+for (u in seq_len(nrow(train_matrix))) {
+  som_cf_score_matrix_dbscan[u, ] <- get_som_cf_scores_for_user(
+    user_idx = u,
+    train_matrix = train_matrix,
+    age_group = age_group,
+    favorite_cluster = favorite_cluster_dbscan,
+    movie_cluster = movie_cluster_dbscan
+  )
+}
+
+# SOM-CF scores with HDBSCAN clusters
+
+som_cf_score_matrix_hdbscan <- matrix(
+  NA_real_,
+  nrow = nrow(train_matrix),
+  ncol = ncol(train_matrix)
+)
+
+rownames(som_cf_score_matrix_hdbscan) <- rownames(train_matrix)
+colnames(som_cf_score_matrix_hdbscan) <- colnames(train_matrix)
+
+for (u in seq_len(nrow(train_matrix))) {
+  som_cf_score_matrix_hdbscan[u, ] <- get_som_cf_scores_for_user(
+    user_idx = u,
+    train_matrix = train_matrix,
+    age_group = age_group,
+    favorite_cluster = favorite_cluster_hdbscan,
+    movie_cluster = movie_cluster_hdbscan
+  )
+}
+
+# The old som_cf_score_matrix variable still points to k-means.
+som_cf_score_matrix <- som_cf_score_matrix_kmeans
 
 ```
 
@@ -786,6 +943,39 @@ f1_at_k <- function(precision, recall) {
   2 * precision * recall / (precision + recall)
 }
 
+dcg_from_relevances <- function(relevances) {
+  relevances <- as.numeric(relevances)
+  sum((2^relevances - 1) / log2(seq_along(relevances) + 1))
+}
+
+ndcg_at_k <- function(recommended, test_row, k = 10) {
+  
+  recommended_k <- head(recommended, k)
+  recommended_k <- recommended_k[!is.na(recommended_k)]
+  
+  if (length(recommended_k) == 0) return(NA_real_)
+  
+  rel <- test_row[recommended_k]
+  rel[is.na(rel)] <- 0
+  
+  if (length(rel) < k) {
+    rel <- c(rel, rep(0, k - length(rel)))
+  }
+  
+  ideal_rel <- sort(test_row[!is.na(test_row)], decreasing = TRUE)
+  ideal_rel <- head(ideal_rel, k)
+  
+  if (length(ideal_rel) < k) {
+    ideal_rel <- c(ideal_rel, rep(0, k - length(ideal_rel)))
+  }
+  
+  idcg <- dcg_from_relevances(ideal_rel)
+  
+  if (idcg == 0) return(NA_real_)
+  
+  dcg_from_relevances(rel) / idcg
+}
+
 ```
 
 ```{r}
@@ -856,6 +1046,7 @@ evaluate_recommender <- function(get_recs_fun, k_values = c(5, 10)) {
     precisions <- c()
     recalls <- c()
     f1s <- c()
+    ndcgs <- c()
     
     for (u in seq_len(nrow(train_matrix))) {
       
@@ -869,10 +1060,12 @@ evaluate_recommender <- function(get_recs_fun, k_values = c(5, 10)) {
       p <- precision_at_k(recs, relevant, k)
       r <- recall_at_k(recs, relevant, k)
       f <- f1_at_k(p, r)
+      n <- ndcg_at_k(recs, test_matrix[u, ], k)
       
       precisions <- c(precisions, p)
       recalls <- c(recalls, r)
       f1s <- c(f1s, f)
+      ndcgs <- c(ndcgs, n)
     }
     
     results <- rbind(
@@ -882,6 +1075,7 @@ evaluate_recommender <- function(get_recs_fun, k_values = c(5, 10)) {
         precision = mean(precisions, na.rm = TRUE),
         recall = mean(recalls, na.rm = TRUE),
         f1 = mean(f1s, na.rm = TRUE),
+        ndcg = mean(ndcgs, na.rm = TRUE),
         evaluated_users = length(f1s)
       )
     )
@@ -915,6 +1109,24 @@ get_cbf_recommendations <- function(user_idx, k) {
 
 get_somcf_recommendations <- function(user_idx, k) {
   scores <- som_cf_score_matrix[user_idx, ]
+  scores <- remove_seen_items(scores, user_idx)
+  top_k_from_scores(scores, k)
+}
+
+get_somcf_kmeans_recommendations <- function(user_idx, k) {
+  scores <- som_cf_score_matrix_kmeans[user_idx, ]
+  scores <- remove_seen_items(scores, user_idx)
+  top_k_from_scores(scores, k)
+}
+
+get_somcf_dbscan_recommendations <- function(user_idx, k) {
+  scores <- som_cf_score_matrix_dbscan[user_idx, ]
+  scores <- remove_seen_items(scores, user_idx)
+  top_k_from_scores(scores, k)
+}
+
+get_somcf_hdbscan_recommendations <- function(user_idx, k) {
+  scores <- som_cf_score_matrix_hdbscan[user_idx, ]
   scores <- remove_seen_items(scores, user_idx)
   top_k_from_scores(scores, k)
 }
@@ -959,6 +1171,18 @@ make_final_emb_recommender <- function(hybrid_mat) {
       user_idx = user_idx,
       hybrid_cf_cbf = hybrid_mat,
       som_cf_score_matrix = som_cf_score_matrix,
+      n = k,
+      shortlist_size = 200
+    )
+  }
+}
+
+make_final_emb_recommender_with_som <- function(hybrid_mat, som_mat) {
+  function(user_idx, k) {
+    get_final_hybrid_recommendations(
+      user_idx = user_idx,
+      hybrid_cf_cbf = hybrid_mat,
+      som_cf_score_matrix = som_mat,
       n = k,
       shortlist_size = 200
     )
@@ -1033,13 +1257,20 @@ results_somcf <- evaluate_recommender(get_somcf_recommendations)
 results_hybrid <- evaluate_recommender(get_hybrid_recommendations)
 results_final_paper_style <- evaluate_recommender(get_final_recommendations)
 results_final_weighted <- evaluate_recommender(get_final_weighted)
+results_somcf_kmeans <- evaluate_recommender(get_somcf_kmeans_recommendations)
+results_somcf_dbscan <- evaluate_recommender(get_somcf_dbscan_recommendations)
+results_somcf_hdbscan <- evaluate_recommender(get_somcf_hdbscan_recommendations)
 
 results_cf$model <- "CF"
 results_cbf$model <- "CBF (TF-IDF)"
 results_somcf$model <- "SOM-CF"
+results_somcf_kmeans$model <- "SOM-CF (k-means)"
+results_somcf_dbscan$model <- "SOM-CF (DBSCAN)"
+results_somcf_hdbscan$model <- "SOM-CF (HDBSCAN)"
 results_hybrid$model <- "Hybrid (TF-IDF)"
 results_final_paper_style$model <- "Final (paper style, TF-IDF)"
 results_final_weighted$model <- "Final (weighted)"
+
 
 # Embedding-based variants for direct comparison with TF-IDF — one row group per registered embedding model.
 emb_results <- list()
@@ -1057,7 +1288,9 @@ all_results <- rbind(
   results_cf,
   results_cbf,
   do.call(rbind, lapply(emb_results, function(x) x[grepl("^CBF", x$model), ])),
-  results_somcf,
+  results_somcf_kmeans,
+  results_somcf_dbscan,
+  results_somcf_hdbscan,
   results_hybrid,
   do.call(rbind, lapply(emb_results, function(x) x[grepl("^Hybrid", x$model), ])),
   results_final_paper_style,
