@@ -1057,7 +1057,19 @@ make_final_weighted <- function(beta) {
     }
     
     som_scores <- som_cf_score_matrix[user_idx, shortlist_ids]
+    
+    # If DBSCAN/SOM-CF has no useful scores, fall back to hybrid embeddings
+    if (all(is.na(som_scores))) {
+      return(head(shortlist_ids, k))
+    }
+    
     som_scores[is.na(som_scores)] <- 0
+    
+    # Normalize SOM scores to avoid overpowering the base hybrid
+    if (max(som_scores, na.rm = TRUE) != min(som_scores, na.rm = TRUE)) {
+      som_scores <- (som_scores - min(som_scores, na.rm = TRUE)) /
+        (max(som_scores, na.rm = TRUE) - min(som_scores, na.rm = TRUE))
+    }
     
     combined_scores <- base_scores[shortlist_ids] + beta * som_scores
     
