@@ -519,7 +519,7 @@ unit_cluster_kmeans <- kmeans_model$cluster
 film_unit <- som_model$unit.classif
 
 #  Cluster for each Films
-movie_cluster_kmeans <- unit_cluster[film_unit]
+movie_cluster_kmeans <- unit_cluster_kmeans[film_unit] # changed this from unit_cluster, because it couldn't find it on initial run
 
 # add names from matrix
 names(movie_cluster_kmeans) <- rownames(movie_genre_matrix)
