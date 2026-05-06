@@ -242,6 +242,76 @@ cf_score_matrix[1:6, 1:5]
 ### Content-based with tf-idf on movie titles only (Component 2)
 
 ```{r}
+
+# -----------------------------
+# Baseline CBF: TF-IDF on movie titles only
+# -----------------------------
+
+movie_id <- colnames(ratings_matrix)
+
+text_clean <- movie_id
+names(text_clean) <- movie_id
+
+if (length(text_clean) == length(movie_id)) {
+  names(text_clean) <- movie_id
+} else {
+  stop("Length mismatch: ratings_matrix movie IDs and title vector do not match.")
+}
+
+text_lemma <- textstem::lemmatize_strings(text_clean)
+
+it <- itoken(text_lemma, tokenizer = word_tokenizer, progressbar = FALSE)
+
+vocab <- create_vocabulary(it)
+vocab <- prune_vocabulary(vocab, term_count_min = 1, doc_proportion_max = 0.8)
+vocab <- vocab[!vocab$term %in% stopwords::stopwords("en"), ]
+
+vectorizer <- vocab_vectorizer(vocab)
+dtm <- create_dtm(it, vectorizer)
+
+tfidf <- TfIdf$new()
+X_tfidf_title <- as.matrix(tfidf$fit_transform(dtm))
+
+row_norm <- sqrt(rowSums(X_tfidf_title^2))
+row_norm[row_norm == 0] <- 1
+X_tfidf_title <- X_tfidf_title / row_norm
+
+rownames(X_tfidf_title) <- movie_id
+
+cbf_title_score_matrix <- matrix(
+  NA,
+  nrow = nrow(train_matrix),
+  ncol = ncol(train_matrix),
+  dimnames = list(rownames(ratings_matrix), colnames(ratings_matrix))
+)
+
+for (u in 1:nrow(train_matrix)) {
+  user_ratings <- train_matrix[u, ]
+  liked_idx <- which(!is.na(user_ratings) & user_ratings >= 2.5)
+  
+  if (length(liked_idx) == 0) next
+  
+  user_profile <- colMeans(X_tfidf_title[liked_idx, , drop = FALSE])
+  scores <- as.numeric(X_tfidf_title %*% user_profile)
+  
+  scores[!is.na(user_ratings)] <- NA
+  
+  cbf_title_score_matrix[u, ] <- scores
+}
+
+dim(cbf_title_score_matrix)
+dim(cf_score_matrix)
+
+all(rownames(cf_score_matrix) == rownames(cbf_title_score_matrix))
+all(colnames(cf_score_matrix) == colnames(cbf_title_score_matrix))
+
+```
+
+
+
+### Content-based with tf-idf on movie descriptions (Component 2 modified)
+
+```{r}
 ## step2: Content based with tf-idf on movie descriptions
 # 1. Spaltennamen der Matrix holen (das sind deine 870 IDs/Titel)
 movie_id <- colnames(ratings_matrix)
@@ -319,6 +389,8 @@ print(dim(cf_score_matrix))
 # Sanity Check: Sind die Zeilen und Spalten identisch?
 stopifnot(all(rownames(cf_score_matrix) == rownames(cbf_score_matrix)))
 stopifnot(all(colnames(cf_score_matrix) == colnames(cbf_score_matrix)))
+
+cbf_desc_score_matrix <- cbf_score_matrix # rename
 
 names(extended_items)
 ```
@@ -861,9 +933,11 @@ cf_score_matrix_norm<- cf_score_matrix/5
 
 as.matrix(cf_score_matrix_norm[1:6, 1:5])
 
-##now add matrizes to get the hybrid score
-hybrid_matrix<-cf_score_matrix_norm+cbf_score_matrix
-as.matrix(hybrid_matrix[1:6, 1:5])
+##now add matrizes to get the hybrid score for baseline
+hybrid_matrix_title<-cf_score_matrix_norm+cbf_title_score_matrix
+
+# hybrid for tf-idf with descriptions
+hybrid_matrix_desc <- cf_score_matrix_norm + cbf_desc_score_matrix
 
 # Parallel hybrid for each embedding model — same combination rule, different vector space for CBF.
 # Note: embedding cosines can be negative ([-1, 1]), unlike TF-IDF cosines on non-negative vectors ([0, 1]).
@@ -871,18 +945,19 @@ hybrid_emb_matrix <- lapply(cbf_emb_score_matrix, function(cbf) cf_score_matrix_
 as.matrix(hybrid_emb_matrix$nomic[1:6, 1:5])
 as.matrix(hybrid_emb_matrix$gemma[1:6, 1:5])
 
-##get top 200 scores per user
-get_top_n <- function(scores, n = 200) {
-  idx <- order(scores, decreasing = TRUE, na.last = NA)[1:n]
-  return(idx)
-}
 
-top200_list <- lapply(1:nrow(hybrid_matrix), function(u) {
-  scores <- hybrid_matrix[u, ]
-  order(scores, decreasing = TRUE, na.last = NA)[1:200]
-})
-top200_list[[1]]
-length(top200_list[[1]])
+##get top 200 scores per user
+# get_top_n <- function(scores, n = 200) {
+#   idx <- order(scores, decreasing = TRUE, na.last = NA)[1:n]
+#   return(idx)
+# }
+
+# top200_list <- lapply(1:nrow(hybrid_matrix), function(u) {
+#   scores <- hybrid_matrix[u, ]
+#   order(scores, decreasing = TRUE, na.last = NA)[1:200]
+# })
+# top200_list[[1]]
+# length(top200_list[[1]])
 #colnames(hybrid_matrix)[top200_list[[1]]]  ###look at films
 
 ```
@@ -1101,8 +1176,14 @@ get_cf_recommendations <- function(user_idx, k) {
   top_k_from_scores(scores, k)
 }
 
-get_cbf_recommendations <- function(user_idx, k) {
-  scores <- cbf_score_matrix[user_idx, ]
+get_cbf_title_recommendations <- function(user_idx, k) {
+  scores <- cbf_title_score_matrix[user_idx, ]
+  scores <- remove_seen_items(scores, user_idx)
+  top_k_from_scores(scores, k)
+}
+
+get_cbf_desc_recommendations <- function(user_idx, k) {
+  scores <- cbf_desc_score_matrix[user_idx, ]
   scores <- remove_seen_items(scores, user_idx)
   top_k_from_scores(scores, k)
 }
@@ -1131,8 +1212,14 @@ get_somcf_hdbscan_recommendations <- function(user_idx, k) {
   top_k_from_scores(scores, k)
 }
 
-get_hybrid_recommendations <- function(user_idx, k) {
-  scores <- hybrid_matrix[user_idx, ]
+get_hybrid_title_recommendations <- function(user_idx, k) {
+  scores <- hybrid_matrix_title[user_idx, ]
+  scores <- remove_seen_items(scores, user_idx)
+  top_k_from_scores(scores, k)
+}
+
+get_hybrid_desc_recommendations <- function(user_idx, k) {
+  scores <- hybrid_matrix_desc[user_idx, ]
   scores <- remove_seen_items(scores, user_idx)
   top_k_from_scores(scores, k)
 }
@@ -1140,7 +1227,7 @@ get_hybrid_recommendations <- function(user_idx, k) {
 get_final_recommendations <- function(user_idx, k) {
   get_final_hybrid_recommendations(
     user_idx = user_idx,
-    hybrid_cf_cbf = hybrid_matrix,
+    hybrid_cf_cbf = hybrid_matrix_title,
     som_cf_score_matrix = som_cf_score_matrix,
     n = k,
     shortlist_size = 200
@@ -1194,32 +1281,58 @@ get_hybrid_emb_recommendations <- lapply(hybrid_emb_matrix,    make_hybrid_emb_r
 get_final_emb_recommendations  <- lapply(hybrid_emb_matrix,    make_final_emb_recommender)
 
 
+# -----------------------------
+# Final hybrid variants by SOM-CF component
+# -----------------------------
+
+make_final_paper_style <- function(base_matrix, som_matrix, shortlist_n = 200) {
+  function(user_idx, k) {
+    
+    base_scores <- base_matrix[user_idx, ]
+    base_scores <- remove_seen_items(base_scores, user_idx)
+    
+    shortlist_ids <- names(sort(base_scores, decreasing = TRUE))[1:min(shortlist_n, length(base_scores))]
+    
+    som_scores <- som_matrix[user_idx, shortlist_ids]
+    som_scores[is.na(som_scores)] <- 0
+    
+    names(sort(som_scores, decreasing = TRUE))[1:min(k, length(som_scores))]
+  }
+}
+
+# weighted (not a priority)
 get_final_weighted <- function(user_idx, k) {
   
-  base_scores <- hybrid_matrix[user_idx, ]
-  shortlist_ids <- names(sort(base_scores, decreasing = TRUE))[1:200]
+  base_scores <- hybrid_matrix_title[user_idx, ]
+  # remove movies already seen in train
+  base_scores <- remove_seen_items(base_scores, user_idx)
+  
+  shortlist_ids <- names(sort(base_scores, decreasing = TRUE))[1:min(200, length(base_scores))]
   
   som_scores <- som_cf_score_matrix[user_idx, shortlist_ids]
   som_scores[is.na(som_scores)] <- 0
   
   combined_scores <- base_scores[shortlist_ids] + som_scores
   
-  names(sort(combined_scores, decreasing = TRUE))[1:k]
+  names(sort(combined_scores, decreasing = TRUE))[1:min(k, length(combined_scores))]
 }
 
-
-make_final_weighted <- function(beta) {
+make_final_weighted <- function(beta, som_matrix = som_cf_score_matrix) {
   function(user_idx, k) {
     
-    base_scores <- hybrid_matrix[user_idx, ]
-    shortlist_ids <- names(sort(base_scores, decreasing = TRUE))[1:200]
+    base_scores <- hybrid_matrix_title[user_idx, ]
     
-    som_scores <- som_cf_score_matrix[user_idx, shortlist_ids]
+    # remove movies already seen in train
+    base_scores <- remove_seen_items(base_scores, user_idx)
+    
+    shortlist_ids <- names(sort(base_scores, decreasing = TRUE))[1:min(200, length(base_scores))]
+    
+    som_scores <- som_matrix[user_idx, shortlist_ids]
     som_scores[is.na(som_scores)] <- 0
     
     combined_scores <- base_scores[shortlist_ids] + beta * som_scores
     
-    names(sort(combined_scores, decreasing = TRUE))[1:k]
+    names(sort(combined_scores, decreasing = TRUE))[1:min(k, length(combined_scores))]
   }
 }
 
@@ -1252,24 +1365,86 @@ compute_rmse <- function(pred_matrix, test_matrix) {
 ```{r}
 
 results_cf <- evaluate_recommender(get_cf_recommendations)
-results_cbf <- evaluate_recommender(get_cbf_recommendations)
+
+results_cbf_title <- evaluate_recommender(get_cbf_title_recommendations)
+results_cbf_desc <- evaluate_recommender(get_cbf_desc_recommendations)
+
 results_somcf <- evaluate_recommender(get_somcf_recommendations)
-results_hybrid <- evaluate_recommender(get_hybrid_recommendations)
-results_final_paper_style <- evaluate_recommender(get_final_recommendations)
-results_final_weighted <- evaluate_recommender(get_final_weighted)
+
+results_hybrid_title <- evaluate_recommender(get_hybrid_title_recommendations)
+results_hybrid_desc <- evaluate_recommender(get_hybrid_desc_recommendations)
+
 results_somcf_kmeans <- evaluate_recommender(get_somcf_kmeans_recommendations)
 results_somcf_dbscan <- evaluate_recommender(get_somcf_dbscan_recommendations)
 results_somcf_hdbscan <- evaluate_recommender(get_somcf_hdbscan_recommendations)
 
+# Paper-style final hybrid:
+# first shortlist by CF + CBF, then rerank by SOM-CF
+get_final_kmeans_title <- make_final_paper_style(
+  base_matrix = hybrid_matrix_title,
+  som_matrix  = som_cf_score_matrix_kmeans
+)
+
+get_final_dbscan_title <- make_final_paper_style(
+  base_matrix = hybrid_matrix_title,
+  som_matrix  = som_cf_score_matrix_dbscan
+)
+
+get_final_hdbscan_title <- make_final_paper_style(
+  base_matrix = hybrid_matrix_title,
+  som_matrix  = som_cf_score_matrix_hdbscan
+)
+
+# 
+get_final_kmeans_desc <- make_final_paper_style(
+  base_matrix = hybrid_matrix_desc,
+  som_matrix  = som_cf_score_matrix_kmeans
+)
+
+get_final_dbscan_desc <- make_final_paper_style(
+  base_matrix = hybrid_matrix_desc,
+  som_matrix  = som_cf_score_matrix_dbscan
+)
+
+get_final_hdbscan_desc <- make_final_paper_style(
+  base_matrix = hybrid_matrix_desc,
+  som_matrix  = som_cf_score_matrix_hdbscan
+)
+
+
+results_final_kmeans_desc <- evaluate_recommender(get_final_kmeans_desc)
+results_final_dbscan_desc <- evaluate_recommender(get_final_dbscan_desc)
+results_final_hdbscan_desc <- evaluate_recommender(get_final_hdbscan_desc)
+results_final_kmeans_title <- evaluate_recommender(get_final_kmeans_title)
+results_final_dbscan_title <- evaluate_recommender(get_final_dbscan_title)
+results_final_hdbscan_title <- evaluate_recommender(get_final_hdbscan_title)
+
+results_final_weighted <- evaluate_recommender(get_final_weighted)
+
+
+
 results_cf$model <- "CF"
-results_cbf$model <- "CBF (TF-IDF)"
+
+results_cbf_title$model <- "CBF TF-IDF titles only baseline"
+results_cbf_desc$model <- "CBF TF-IDF descriptions improved"
+
 results_somcf$model <- "SOM-CF"
 results_somcf_kmeans$model <- "SOM-CF (k-means)"
 results_somcf_dbscan$model <- "SOM-CF (DBSCAN)"
 results_somcf_hdbscan$model <- "SOM-CF (HDBSCAN)"
-results_hybrid$model <- "Hybrid (TF-IDF)"
-results_final_paper_style$model <- "Final (paper style, TF-IDF)"
-results_final_weighted$model <- "Final (weighted)"
+
+results_hybrid_title$model <- "Hybrid: CF + CBF title TF-IDF baseline"
+results_hybrid_desc$model <- "Hybrid: CF + CBF description TF-IDF improved"
+
+results_final_kmeans_desc$model <- "Final: CF + CBF description TF-IDF + SOM-CF k-means"
+results_final_dbscan_desc$model <- "Final: CF + CBF description TF-IDF + SOM-CF DBSCAN"
+results_final_hdbscan_desc$model <- "Final: CF + CBF description TF-IDF + SOM-CF HDBSCAN"
+results_final_kmeans_title$model <- "Final: CF + CBF title TF-IDF + SOM-CF k-means"
+results_final_dbscan_title$model <- "Final: CF + CBF title TF-IDF + SOM-CF DBSCAN"
+results_final_hdbscan_title$model <- "Final: CF + CBF title TF-IDF + SOM-CF HDBSCAN"
+
+
+results_final_weighted$model <- "Final weighted: title TF-IDF + SOM-CF default"
 
 
 # Embedding-based variants for direct comparison with TF-IDF — one row group per registered embedding model.
@@ -1286,14 +1461,26 @@ for (nm in names(embedding_models)) {
 
 all_results <- rbind(
   results_cf,
-  results_cbf,
+  results_cbf_title,
+  results_cbf_desc,
   do.call(rbind, lapply(emb_results, function(x) x[grepl("^CBF", x$model), ])),
+  
   results_somcf_kmeans,
   results_somcf_dbscan,
   results_somcf_hdbscan,
-  results_hybrid,
+  
+  results_hybrid_title,
+  results_hybrid_desc,
   do.call(rbind, lapply(emb_results, function(x) x[grepl("^Hybrid", x$model), ])),
-  results_final_paper_style,
+  
+  results_final_kmeans_title, # final paper-style
+  results_final_dbscan_title,
+  results_final_hdbscan_title,
+  
+  results_final_kmeans_desc,
+  results_final_dbscan_desc,
+  results_final_hdbscan_desc,
+  
   do.call(rbind, lapply(emb_results, function(x) x[grepl("^Final", x$model), ])),
   results_final_weighted
 )
@@ -1357,8 +1544,8 @@ RMSE Evaluation
 
 The Root Mean Squared Error (RMSE) was computed to evaluate the accuracy of predicted ratings for the CF and SOM-CF models. The results are shown below:
 
-CF: 0.9169
-SOM-CF: 0.9206
+CF: 0.9311987
+SOM-CF: 0.9382977
 
 Contrary to the claims made in the original paper, the SOM-CF model does not improve prediction accuracy. Instead, it results in a slightly higher RMSE, indicating worse performance.
 ```
@@ -1369,7 +1556,7 @@ Contrary to the claims made in the original paper, the SOM-CF model does not imp
 
 summary_table <- data.frame(
   Model = c("CF", "SOM-CF", "Hybrid (CF+CBF)", "Final (with SOM)"),
-  RMSE = c(0.9169, 0.9206, NA, NA),
+  RMSE = c(0.9312, 0.9383, NA, NA),
   F1_at_10 = c(0.0459, 0.0354, 0.0510, 0.0339),
   Key_Observation = c(
     "Strong baseline",
@@ -1406,7 +1593,7 @@ Overall, these findings suggest that the SOM-CF component is not robust in this 
 for (u in 1:5) {
   recs <- get_final_hybrid_recommendations(
     user_idx = u,
-    hybrid_cf_cbf = hybrid_matrix,
+    hybrid_cf_cbf = hybrid_matrix_title,
     som_cf_score_matrix = som_cf_score_matrix,
     n = 10,
     shortlist_size = 200
