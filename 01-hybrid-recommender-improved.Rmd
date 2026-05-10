@@ -1120,7 +1120,7 @@ evaluate_recommender <- function(get_recs_fun, k_values = c(5, 10)) {
     
     precisions <- c()
     recalls <- c()
-    f1s <- c()
+    user_f1s <- c()
     ndcgs <- c()
     
     for (u in seq_len(nrow(train_matrix))) {
@@ -1134,17 +1134,23 @@ evaluate_recommender <- function(get_recs_fun, k_values = c(5, 10)) {
       
       p <- precision_at_k(recs, relevant, k)
       r <- recall_at_k(recs, relevant, k)
-      f <- f1_at_k(p, r)
+      user_f1 <- f1_at_k(p, r)
       n <- ndcg_at_k(recs, test_matrix[u, ], k)
       
       precisions <- c(precisions, p)
       recalls <- c(recalls, r)
-      f1s <- c(f1s, f)
+      user_f1s <- c(user_f1s, user_f1)
       ndcgs <- c(ndcgs, n)
     }
     
     mean_precision <- mean(precisions, na.rm = TRUE)
     mean_recall <- mean(recalls, na.rm = TRUE)
+    
+    # Important:
+    # The F1 displayed next to the aggregated precision/recall must be computed
+    # from those same aggregated precision/recall values. If we instead average
+    # per-user F1 values, the resulting number is a different macro statistic and
+    # does not have to lie between the displayed precision and recall.
     aggregate_f1 <- f1_at_k(mean_precision, mean_recall)
     
     results <- rbind(
@@ -1156,7 +1162,7 @@ evaluate_recommender <- function(get_recs_fun, k_values = c(5, 10)) {
         f1 = aggregate_f1,
         mean_user_f1 = mean(user_f1s, na.rm = TRUE),
         ndcg = mean(ndcgs, na.rm = TRUE),
-        evaluated_users = length(f1s)
+        evaluated_users = length(user_f1s)
       )
     )
   }
