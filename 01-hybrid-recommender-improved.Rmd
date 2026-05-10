@@ -1,6 +1,6 @@
 ---
 title: "Hybrid Recommender Systems for Movie Recommendation"
-author: "Clemens, Volki, Lara, Yaro, Alireza"
+author: "Dincer Lara, Ismaili Alireza, Leeb Clemens Alexander, May Volkmar, Semennikov Iaroslav"
 date: "`r Sys.Date()`"
 output:
   html_document:
@@ -18,9 +18,14 @@ knitr::opts_chunk$set(
 )
 ```
 
+
 ## Introduction
 
-This project evaluates several recommender-system approaches on the MovieLens dataset. We compare collaborative filtering, content-based filtering, SOM-based collaborative filtering, and hybrid models. The goal is to identify whether hybridization improves recommendation quality compared with standalone baselines.
+This project evaluates several recommender-system approaches on the MovieLens dataset, including collaborative filtering (CF), content-based filtering (CBF), SOM-based collaborative filtering, and hybrid recommendation models.
+
+The implementation is partially inspired by the paper *“Hybrid Recommendation System Based on Neural Networks”*, which combines collaborative and content-based techniques with clustering methods to improve recommendation quality. Following this idea, we investigate whether hybridization and semantic content representations improve recommendation performance compared with standalone baseline models.
+
+The models are evaluated using top-K recommendation metrics, including `Precision@K`, `Recall@K`, `F1@K`, and `NDCG@K`.
 
 ### Setup
 
