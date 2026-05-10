@@ -1143,13 +1143,18 @@ evaluate_recommender <- function(get_recs_fun, k_values = c(5, 10)) {
       ndcgs <- c(ndcgs, n)
     }
     
+    mean_precision <- mean(precisions, na.rm = TRUE)
+    mean_recall <- mean(recalls, na.rm = TRUE)
+    aggregate_f1 <- f1_at_k(mean_precision, mean_recall)
+    
     results <- rbind(
       results,
       data.frame(
         k = k,
-        precision = mean(precisions, na.rm = TRUE),
-        recall = mean(recalls, na.rm = TRUE),
-        f1 = mean(f1s, na.rm = TRUE),
+        precision = mean_precision,
+        recall = mean_recall,
+        f1 = aggregate_f1,
+        mean_user_f1 = mean(user_f1s, na.rm = TRUE),
         ndcg = mean(ndcgs, na.rm = TRUE),
         evaluated_users = length(f1s)
       )
